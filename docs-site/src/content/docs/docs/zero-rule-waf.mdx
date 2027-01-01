@@ -1,36 +1,114 @@
 ---
 title: Zero-Rule WAF
-description: 'Opt-in pure Sans-IO syntactic and behavioral WAF ([waf]): grammatical SQLi, XSS, Shell, XML/XXE, SSTI, and NoSQLi lexers with zero regex rulesets, bounded streaming POST & multipart/form-data inspection, canonicalized exclusions, and tarpit containment.'
+description: 'Haldir''s optional built-in WAF ([waf]): it parses requests for SQL injection, XSS, shell, XXE, SSTI and NoSQL injection instead of matching regex rule lists, so there are no rules to update. Off by default; matches go to the maze instead of a 403.'
 head:
   - tag: title
     content: 'Haldir Zero-Rule WAF: syntactic lexers, bounded POST inspection and tarpit mode'
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import { Aside, Steps } from '@astrojs/starlight/components';
 
-<span id="why-zero-rule" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+The Zero-Rule WAF is an optional web application firewall built into Haldir. Instead of hundreds of regular expressions, it *parses* each value the way a database, browser or shell would. It flags SQL injection, XSS, shell commands, XXE, template injection and NoSQL operators, with no rule set to download or update.
 
-## Why Zero Rulesets & Zero CRS Maintenance
+It is **off by default** (`[waf] enabled = false`). Turn it on if you have no WAF in front of your app, or if you want attacks contained instead of rejected.
 
-Traditional Web Application Firewalls rely on hundreds of regular-expression signatures (such as OWASP Core Rule Set) that suffer from catastrophic backtracking (`ReDoS`), constant version churn, and fragile false positives on technical prose, JSON payloads, or developer traffic.
+On a match it sends the attacker into the maze (an endless graph of fake pages) by default, instead of returning a `403`. The attacker learns nothing about what was caught.
 
-Haldir's opt-in **`[waf]`** (`enabled = false` by default) is implemented in 100% pure Sans-IO Rust (`haldir-core::waf`) using **grammatical tokenizers and structural lexers** instead of regex rulesets:
+## Quick start
 
-- **Zero external rulesets or CRS updates:** every detector parses language structure directly in bounded linear time (`O(n)`).
-- **3-pass bounded percent-decoding:** every inspected slice goes through up to 3 percent-decoding passes, and the detectors read each form on the way: a backend may work on any of them, and one pass too many can hide a payload. That is at most four scans. A stack `[u8; 512]` and zero-copy borrowing keep values without `%`/`+` encoding cheap.
-- **Continuously fuzzed & panic-free:** exercised by `fuzz/fuzz_targets/fuzz_waf.rs` under workspace `#![forbid(unsafe_code)]` and `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`.
+<Steps>
 
-<Aside type="tip" title="Strictly Opt-In by Default">
-`[waf]` ships with `enabled = false` so existing Haldir deployments remain completely unaffected until you explicitly opt in. When `shadow_mode = true`, `[waf]` automatically downgrades to `mode = "detect"` (observe-only), and `allowlist_cidrs` always bypasses WAF inspection unconditionally.
+1. **Turn it on in detect mode.** It logs matches and changes nothing for visitors.
+
+   ```toml title="haldir.toml (WAF in observe-only mode)"
+   [waf]
+   enabled = true
+   mode = "detect"   # log only; switch to "tarpit" after a clean soak
+   ```
+
+2. **Soak for about 24 hours** with the flat SIEM log on (`observability.audit_jsonl_path`).
+
+3. **Run the soak report** ([see below](#shadow-soak-promotion)) and add any of your own routes it flags to `exclude_paths`.
+
+4. **Promote.** Set `mode = "tarpit"` (or remove the line: it is the default) and run `systemctl reload haldir`.
+
+</Steps>
+
+<Aside type="tip" title="Safe by default">
+`[waf]` ships with `enabled = false`, so existing deployments are unaffected until you opt in. With `shadow_mode = true`, `[waf]` automatically drops to `mode = "detect"` (observe only). Addresses in `allowlist_cidrs` are never inspected.
 </Aside>
+
+<span id="tarpit-mode" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## What happens on a match
+
+A `403 Forbidden` tells a scanner or an AI pentest agent exactly which payload tripped the filter, so it can keep changing the encoding until one gets through. Haldir's default avoids that.
+
+| `mode` | What the attacker gets | What you get |
+| --- | --- | --- |
+| `"tarpit"` (default) | The maze: endless fake pages, no LLM calls, instead of an error. In `forward_auth`, the check answers with `x-haldir-action: tarpit`. | The address goes into the ban table as `EnforcementAction::TarpitIp` (respecting `nat_safe_inline_blocking`). Its follow-up requests stay in the maze and never reach your app, at zero LLM cost. |
+| `"detect"` | Nothing changes. | A log entry and a metric only. Use it for the soak. |
+| `"block"` | A hard drop: `EnforcementAction::DropIp`, with TCP `Connection: close` plus the OS firewall / Linux XDP / Cloudflare / CrowdSec outbox sinks. | Switch at any time and reload with `SIGHUP`. |
+
+Every detection is counted by kind in `haldir top` (press `t`) and correlated with SSH, internal API and Tetragon events in `haldir report`.
+
+<span id="shadow-soak-promotion" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Soak in shadow mode, then promote
+
+<Aside type="note" title="Apache: bodies are not inspected by default">
+With Apache, `haldir init --auto` and `install.sh --auto` choose `mode = "inline"`, the only mode in which Haldir sees request bodies, and turn body inspection off (`inspect_post_body_bytes = 0`). Otherwise an editor who saves a post with an embedded video or a script would be contained. The rest of the WAF works as behind the other proxies. To inspect bodies, set `inspect_post_body_bytes = 8192` and soak first.
+</Aside>
+
+Before you turn on tarpitting in production, run `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with the flat SIEM JSON log on (`observability.audit_jsonl_path`). Then run the promotion report, which needs no dependencies:
+
+```bash title="Shadow-soak promotion report"
+# Human-readable Markdown GO / REVIEW report
+./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl
+
+# Machine-readable JSON report (or pipe from stdin / journalctl)
+./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl --json
+```
+
+The report sums up: total SIEM events, `ERROR`-level logs, `waf_detection` counts by `waf_kind` and `waf_fingerprint`, the top triggering paths, `internal_api_decoy` / `decoy_service_interaction` / `ssh_lateral_movement` counts, and the Linux Landlock `sandbox_status` (`enforced` vs `unsupported_kernel`). It ends with a verdict:
+
+- **`GO`:** at least one event in the log, `0` errors, and no unexpected repeated `waf_detection` bursts or held-back decisions on normal application routes. Set `mode = "tarpit"` and reload (`systemctl reload haldir`, i.e. `SIGHUP`). If the report has a `Decisions Held Back` table, read it before you also set `shadow_mode = false`.
+- **`REVIEW`:** lists every normal route with repeated triggers as ready-to-paste `exclude_paths` candidates (for example rich-text editors or webhook endpoints), to check before promoting.
+  - A path with a `[redacted]` part is listed but left out of the ready-to-paste snippet.
+  - Repeats that one client spread over several paths are reported as a separate reason. So are `script_probe_flood` and `adaptive_rate_limit`, added up over all paths, with the setting to change if these clients are your customers. No path is suggested for `script_probe_flood`, because excluding one page does not stop it on the others.
+  - Payload detections (such as `syntactic_xss`) on `/wp-admin`, `/wp-content/`, `/wp-includes/`, `/wp-login.php` and `/xmlrpc.php` count too, because on a WordPress site they may come from your own editors; path scans and `login_brute_force` there do not.
+  - The two pages that take a password are listed but left out of the snippet. So is the home page: `/` in `exclude_paths` covers every path and switches the WAF off for the whole site.
+
+The `Decisions Held Back` table lists what `shadow_mode` or a detect mode prevented: exploit traps, canaries, WAF bridge alerts, Edge AI verdicts and Response DLP. Each row is a visitor who would have been banned, or a response that would have been blocked. Three or more on one path give `REVIEW`, except on paths that scanners ask every site for (`/.env`, `/.git/config` and other hidden files). Edge AI verdicts only become bans if `sentinel.mode` is `"tarpit"` as well.
+
+An empty log gives `REVIEW`: nothing was observed. Clean requests are not logged, so check yourself that the log covers the whole soak.
+
+The report adds up `waf_count`, so coalesced summaries count in full; logs from v0.3.6 and older work unchanged.
 
 <span id="grammatical-detectors" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Syntactic Lexers & Behavioral Guards
+## What it detects
 
-The syntactic detectors read every parameter of the query, the path as a whole and each of its segments (`/product/1' OR '1'='1`), the `User-Agent`, `Referer` and cookies, and in inline mode the start of request bodies. Each value is read as it was sent and after each of up to three passes of percent-decoding.
+The syntactic detectors read every query parameter, the path as a whole and each of its segments (`/product/1' OR '1'='1`), the `User-Agent`, `Referer` and cookies, and, in inline mode, the start of request bodies. Each value is read as sent and after each of up to three rounds of percent-decoding.
 
-Every `[waf]` match returns a structured `WafFinding` (`kind`, `fingerprint`, `location`), increments `haldir_waf_detections_total{kind,mode}`, and writes a flat SIEM warning ([repeats in `detect` mode are coalesced](../waf-sinks/#siem-logging)) + SQLite WAL audit event that participates automatically in multi-layer Kill-Chain correlation.
+| Detector (toggle) | Catches, in plain words |
+| --- | --- |
+| SQL injection (`syntactic_sqli`) | Input that breaks out of a SQL string or number and adds its own query: `UNION SELECT`, `' OR 1=1--`, stacked queries, `sleep()` timing tricks. |
+| Cross-site scripting (`syntactic_xss`) | HTML or JavaScript that would run in a browser: `<script>`, `onerror=` handlers, `javascript:` links. |
+| Shell injection (`syntactic_shell`) | Commands chained onto a value: `; cat /etc/passwd`, `$(id)`, `` `whoami` ``. |
+| XML / XXE (`syntactic_xxe`) | XML that tells the parser to read local files or URLs (`<!ENTITY ... SYSTEM`), or XInclude. |
+| Template injection (`syntactic_ssti`) | Template expressions that reach the server (`{{7*7}}`, `__class__`, `${jndi:...}`). |
+| NoSQL injection (`syntactic_nosqli`) | MongoDB-style operators in keys or parameters (`user[$ne]=`, `{"$gt":""}`). |
+| Protocol anomalies (`protocol_anomalies`) | Requests no real browser sends, and parameter floods. |
+| Rate guard (`rate_limit_rpm`) | Too many requests per minute from one client. |
+| Script and 404 probe guard (`script_probe_threshold`) | A client that tries many different scripts, backups or secret files in two minutes. |
+| Login attempt guard (`login_attempt_limit`) | Slow password guessing over 24 hours. |
+| Response leak guard (`response_dlp_enabled`, inline only, off by default) | Your app accidentally sending `/etc/passwd`, private keys or secret files back to a client. |
+
+Every match returns a structured `WafFinding` (`kind`, `fingerprint`, `location`), increments `haldir_waf_detections_total{kind,mode}`, and writes a flat SIEM warning ([repeats in `detect` mode are coalesced](../waf-sinks/#siem-logging)) plus a SQLite WAL audit event that joins multi-layer kill-chain correlation automatically.
+
+<details>
+<summary>Full detector reference (grammars, signals and exceptions)</summary>
 
 | Engine / Toggle | Metric `kind` | Structural Grammars & Signals |
 | --- | --- | --- |
@@ -45,6 +123,8 @@ Every `[waf]` match returns a structured `WafFinding` (`kind`, `fingerprint`, `l
 | **Zero-Dictionary Script & 404 Probe Guard** (`script_probe_threshold`) | `script_probe_flood` / `not_found_probe_flood` | Pure Sans-IO 120-second distinct-hash scanner guard (`ScriptProbeGuard`, `MAX_SCRIPT_PROBE_IPS = 8192`, fixed `[u64; 32]` slots, zero per-IP heap strings) paired with zero-allocation structural W^X / path-stutter / backup / SQL-dump / hex-webshell traps (`exploit_traps::structural`). Tracks distinct non-core script probes (`.php`, `.phtml`, `.jsp`, `.aspx`, `.cgi`) in BOTH `forward_auth` and `inline` (exempting core CMS scripts & authenticated `/wp-admin/` `wordpress_logged_in_` sessions; those of a WordPress below a directory, such as `/blog/wp-admin/`, count as one script for each directory), together with ambiguous secret, editor, and backup files (`.env.example`, `.gitignore`, `*.bak`, `/www.zip`; `secret_file_probe` names count too when `http.exploit_traps` is off, except database dumps and `config.*` other than `/admin/config.yml`), plus distinct upstream `404` hits on high-signal script/backup/config/VCS/secret files in `inline`, with IPv6 `/64` prefix keying when `ipv6_prefix_ban_len` is enabled. Scripts that exist count too, so this limit does not suit a site with a script for each page (osCommerce, phpBB, JSP): a customer opens six of them in two minutes. Set `script_probe_threshold = 0` there; `haldir init --auto` does so when it finds PHP or Java without WordPress or Laravel. Old addresses count too, even if your site redirects them: after a move away from `.php` or `.aspx`, search engines and link checkers go on asking for them. Set `0` there as well, or name the old addresses in `exclude_paths`. |
 | **Login Attempt Guard** (`login_attempt_limit`) | `login_brute_force` | Counts `POST`s to sign-in paths per client over a rolling 24 hours (`LoginAttemptGuard`, `MAX_LOGIN_TRACKED_IPS = 8192` clients per path class), to catch brute force far too slow for `rate_limit_rpm`. IPv6 clients are counted per prefix when `ipv6_prefix_ban_len` is set. It has limits you should know: see [Slow Login Brute Force](#login-brute-force). Set `login_attempt_limit = 0` to disable. |
 | **Inline Response Exfiltration / DLP** (`response_dlp_enabled`) | `haldir_response_dlp_blocks_total{kind,mode}` | Opt-in (`false` default) linear-time inline response body guard (`inspect_response_leak`, fuzzed by `fuzz_response_dlp`) intercepting 0-day LFI (`/etc/passwd`, `/etc/shadow`), PEM private keys (a block without at least 28 unbroken base64 characters, such as a form placeholder, is ignored), `wp-config.php`/`.env`/AWS/DSN secret dumps, `/proc/*/environ`, and verbatim `uid=... gid=...` RCE output BEFORE reaching the client (requires `mode = "inline"`). |
+
+</details>
 
 ### SQL injections that still pass
 
@@ -61,9 +141,9 @@ We measured this with 2.25 million variants that work in SQLite, PostgreSQL or M
 
 <span id="config-reference" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## `[waf]` Configuration Reference
+## Configuration reference
 
-All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and **hot-reload atomically on `SIGHUP`** without dropping active connections.
+All keys live under `[waf]` in `haldir.toml`. Unknown keys are rejected (`deny_unknown_fields`). Changes **reload atomically on `SIGHUP`** without dropping connections.
 
 | Key | Type | Default | Constraints & Notes |
 | --- | --- | --- | --- |
@@ -89,11 +169,7 @@ All keys live under `[waf]` in `haldir.toml` (strict `deny_unknown_fields`) and 
 | `response_dlp_mode` | `string` | `"block"` | Action on response leak: `"block"` (`502` + ban) \| `"tarpit"` \| `"detect"` |
 | `response_dlp_max_bytes` | `usize` | `65536` | Bounded response prefix inspected (`64 KiB` default, hard cap `262144`) |
 
-Three side effects of `response_dlp_enabled` to know about:
-
-- **Responses leave your application uncompressed**, CSS and JavaScript included, because a compressed body cannot be inspected. Compress in the reverse proxy in front of Haldir if bandwidth matters.
-- **Some byte ranges of text responses get `416`.** A `Range` request could otherwise leave out the bytes that give a leak away. Ranges from byte 0 that cover the whole response, or more than `response_dlp_max_bytes`, still work, and so do single ranges of images, video, archives and other binary files. A request for several ranges at once is refused for every file type. With `response_dlp_mode = "detect"` or `shadow_mode = true` no range is refused.
-- **An answer that your app sends in parts starts later.** With `"block"` and `"tarpit"` nothing of a text response goes out until it has been judged: when it is complete, when `response_dlp_max_bytes` have come, or after 5 seconds. This shows with streamed pages, chat output as `text/plain`, and progress output. `text/event-stream` is not inspected and not held back. With `"detect"` or `shadow_mode = true` everything goes out at once, and a leak is reported as soon as `response_dlp_max_bytes` have passed or the response has ended.
+A full example with every key:
 
 ```toml title="haldir.toml (opt-in Zero-Rule WAF + Response DLP)"
 [waf]
@@ -118,9 +194,15 @@ response_dlp_mode = "block"      # "block" | "tarpit" | "detect"
 response_dlp_max_bytes = 65536   # hard max: 262144
 ```
 
+### Side effects of `response_dlp_enabled`
+
+- **Responses leave your application uncompressed**, CSS and JavaScript included, because a compressed body cannot be inspected. Compress in the reverse proxy in front of Haldir if bandwidth matters.
+- **Some byte ranges of text responses get `416`.** A `Range` request could otherwise leave out the bytes that give a leak away. Ranges from byte 0 that cover the whole response, or more than `response_dlp_max_bytes`, still work, and so do single ranges of images, video, archives and other binary files. A request for several ranges at once is refused for every file type. With `response_dlp_mode = "detect"` or `shadow_mode = true` no range is refused.
+- **A response that your app sends in parts starts later.** With `"block"` and `"tarpit"` nothing of a text response goes out until it has been judged: when it is complete, when `response_dlp_max_bytes` have come, or after 5 seconds. This shows with streamed pages, chat output as `text/plain`, and progress output. `text/event-stream` is not inspected and not held back. With `"detect"` or `shadow_mode = true` everything goes out at once, and a leak is reported as soon as `response_dlp_max_bytes` have passed or the response has ended.
+
 <span id="login-brute-force" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Slow Login Brute Force
+## Slow login brute force
 
 An attacker who tries one password every few minutes never comes near a per-minute rate limit. `login_attempt_limit` counts `POST` requests to sign-in paths per client over a rolling 24 hours, and reports `login_brute_force` once a client goes over it. The finding then follows `waf.mode` like any other, but its ban keeps the base length each time, because a busy office can reach the limit without attacking. Lifting a ban with `haldir unban` also gives the address its sign-in allowance back.
 
@@ -135,7 +217,7 @@ Matching ignores case, trailing slashes, percent-encoding, and anything after a 
 
 ### What it does not do
 
-- **It does not know whether a login succeeded.** In `forward_auth` mode Haldir sees the request, never the answer and normally not the body. It counts attempts, not failures, so successful sign-ins count too. Your application should still lock accounts or slow down after failed passwords.
+- **It does not know whether a login succeeded.** In `forward_auth` mode Haldir sees the request, never the response and normally not the body. It counts attempts, not failures, so successful sign-ins count too. Your application should still lock accounts or slow down after failed passwords.
 - **It does not catch a widely distributed attack.** One or two attempts from each of hundreds of addresses look like ordinary customers. No per-address guard can see that; use two-factor authentication, or a challenge on the login page.
 - **It limits a patient attacker rather than stopping one at the first try.** Up to 150 attempts a day per address reach your application, and attempts made during a ban are not counted. With the default 30-minute tarpit, 285 of the 400 attempts above still get through.
 - **It does not block `/xmlrpc.php` by default.** Jetpack and the WordPress mobile apps send many legitimate `POST`s there, often more than a slow attack does, and nothing in the request separates them reliably. Haldir reports the excess with `mode="detect"`, at most about once an hour per client. If nothing of yours uses XML-RPC, block it with `login_extra_paths = ["xmlrpc"]`, or switch XML-RPC off.
@@ -145,29 +227,11 @@ Matching ignores case, trailing slashes, percent-encoding, and anything after a 
 
 To keep false alarms low, prefer `allowlist_cidrs` or a higher limit over adding a login page to `exclude_paths`, which turns off every WAF check on that page.
 
-<span id="bounded-body-inspection" style={{ display: 'block', scrollMarginTop: '5rem' }} />
-
-## Bounded Streaming POST/PUT/PATCH Body Inspection
-
-In `inline` proxy mode, Haldir inspects query parameters (up to `64`), headers (`User-Agent`, `Referer`, and RFC 6265 `Cookie` values rejoining injected `;` fragments), and `POST`/`PUT`/`PATCH` request bodies **without buffering arbitrary uploads into RAM**:
-
-1. **Streaming prefix peek:** `maybe_inspect_inline_request` reads only up to `waf.inspect_post_body_bytes` (default `8 KiB`, capped at `64 KiB`) under the bounded `5s` body read timeout. A slower body is refused with `408`, except in `mode = "detect"` or `shadow_mode = true`, where Haldir inspects what has arrived and forwards the request.
-2. **Byte-for-byte preservation on bodies `> 8 KiB`:** When a request is clean (or in `mode = "detect"` / `shadow_mode = true`), Haldir chains the peeked `Bytes` prefix directly in front of the unread `BodyDataStream` so multi-chunk bodies larger than `inspect_post_body_bytes` reach your upstream server byte-for-byte intact.
-3. **Structured decoding & binary MIME bypass:**
-   - `application/x-www-form-urlencoded`: splits up to `256` form fields, reads the rest as one text, looks for NoSQL operators in the names of all fields, and decodes `+` as space on pass 1.
-   - `application/json` and `*+json`: decodes every JSON string inside the peeked prefix, object keys included, and checks it for SQLi/XSS/Shell/SSTI/NoSQLi, without false-positiving on JSON Schema keywords. Nesting depth, repeated keys, and the number of values do not matter. If the JSON is truncated or malformed, the raw prefix is inspected as well. JSON escapes are also decoded in a body with a text, form or missing label, because many backends parse JSON whatever the label says, and in a single query, cookie, form or multipart value that is JSON itself, such as `variables` of GraphQL.
-   - `multipart/form-data` (`waf.inspect_multipart = true`): parses every part inside the peeked prefix, inspecting form field names, `filename="..."` attributes, and text/JSON/XML part bodies while skipping binary file uploads (`image/*`, `video/*`, `audio/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`). A part counts as a file only in the form that common clients send: a non-empty `filename`, ordinary headers, and regular `CRLF` framing from the start of the body. Backends disagree about anything else and may hand it to the application as an ordinary field, whatever its `Content-Type` says, so it is inspected as text. The same goes for text outside the parts and for a body without a usable boundary.
-   - **Binary skips:** passes a file on after its first bytes (`image/*` except SVG, `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `application/offset+octet-stream`, `application/pdf`, `application/zip`, and `application/gzip`). If the body starts with `{` or `[`, it is read as JSON, because many backends parse it whatever the label says. So an upload of a JSON file, for example a notebook with shell commands in it, is inspected as well: add the address of such uploads to `exclude_paths` if you need them. A file with a `Content-Encoding` is read up to the limit first. With more than one `Content-Type` field the body is read, by the first type and by the last, because backends differ in which of them they take.
-   - **Binary data under a text label** (compressed analytics, protobuf, error reports with a recording): a body with control characters that is not valid UTF-8 is no text, so only the pieces of text in it that are at least 16 bytes long are inspected. Form fields are always inspected as a whole.
-   - **Packed and transcoded bodies:** a body with `Content-Encoding: gzip` or `deflate` is inspected as sent and unpacked, up to `inspect_post_body_bytes` of the result, so a compression bomb costs no more than a plain body. JSON, XML and text in UTF-16, UTF-32 or UTF-7 are also inspected as text. Brotli (`br`), Zstandard (`zstd`) and bodies packed twice are not unpacked. Browsers do not pack request bodies on their own, so if your backend accepts these codings and you do not use them, answer `415` in the web server in front.
-
-In `forward_auth` (`/_haldir/check`) and `standalone` modes, `[waf]` runs the same syntactic lexers, protocol anomaly checks, `AdaptiveRateGuard`, and `LoginAttemptGuard` over URI query parameters, headers, and HTTP version with zero body buffering. The query, each cookie, `User-Agent`, and `Referer` are read up to 64 KiB (`MAX_FIELD_SCAN_BYTES`). `/_haldir/check` answers `400` to a longer URI where the WAF or `http.exploit_traps` would enforce; the inline proxy accepts none.
-
 <span id="exclude-paths" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Traversal-Proof `exclude_paths` Canonicalization
+## Excluding paths safely (`exclude_paths`)
 
-Naive prefix exclusions are trivially bypassed with dot-segments (`/webhooks/../admin/login`) or shared-prefix siblings (`/webhooks-evil`). Haldir's `is_path_excluded` canonicalizes **both** the incoming request path and every configured entry in `waf.exclude_paths` using `normalize_path_cow` and enforces clean path-segment boundaries:
+Use `exclude_paths` for routes that legitimately carry code-like input, such as webhooks or a Markdown preview. A naive prefix match would be easy to abuse with dot-segments (`/webhooks/../admin/login`) or look-alike siblings (`/webhooks-evil`). Haldir's `is_path_excluded` canonicalizes **both** the request path and every entry in `waf.exclude_paths` with `normalize_path_cow`, and only matches on whole path segments:
 
 - `exclude_paths = ["/webhooks"]` matches `/webhooks` and `/webhooks/stripe`.
 - `/webhooks-admin` does **not** match (segment boundary mismatch).
@@ -177,44 +241,35 @@ Naive prefix exclusions are trivially bypassed with dot-segments (`/webhooks/../
 - Paths failing canonicalization (such as null-byte `%00` attacks) are never excluded.
 - `exclude_paths = ["/"]` matches every path: the WAF then inspects nothing.
 
-<span id="tarpit-mode" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+<span id="bounded-body-inspection" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Why `WafMode::Tarpit` Beats Noisy `403`s
+## How request bodies are inspected
 
-Returning `403 Forbidden` immediately tells automated scanners and autonomous AI pentest agents exactly which payload triggered a filter, letting them mutate encodings until one slips through.
+Which parts of a request the WAF sees depends on the Haldir mode:
 
-With `mode = "tarpit"` (the default when `[waf]` is enabled):
+- **`forward_auth` (`/_haldir/check`) and `standalone`:** the same syntactic lexers, protocol anomaly checks, `AdaptiveRateGuard` and `LoginAttemptGuard` run over URI query parameters, headers and HTTP version, with no body buffering. The query, each cookie, `User-Agent` and `Referer` are read up to 64 KiB (`MAX_FIELD_SCAN_BYTES`). `/_haldir/check` answers `400` to a longer URI where the WAF or `http.exploit_traps` would enforce; the inline proxy accepts none.
+- **`inline`:** Haldir also inspects query parameters (up to `64`), headers (`User-Agent`, `Referer`, and RFC 6265 `Cookie` values, rejoining injected `;` fragments), and the start of `POST`/`PUT`/`PATCH` bodies, **without buffering whole uploads in memory**:
 
-- **Silent diversion:** matched attackers are inserted into the lock-free `BanTable` with `EnforcementAction::TarpitIp` (respecting `nat_safe_inline_blocking`) and served Haldir's deterministic zero-LLM cognitive maze (or `x-haldir-action: tarpit` in `forward_auth`) instead of a `403` error oracle.
-- **Zero upstream load, zero defender LLM spend:** every follow-up request from that attacker is absorbed inside the maze while legitimate traffic passes untouched.
-- **Seamless SIEM & kill-chain telemetry:** detections are counted by kind in `haldir top` (press `t`) and correlate automatically with SSH, Internal API, and Tetragon events in `haldir report`.
-- **Switch to hard drop anytime:** set `mode = "block"` to issue `EnforcementAction::DropIp` (TCP `Connection: close` plus OS firewall / Linux XDP / Cloudflare / CrowdSec outbox sinks) and reload with `SIGHUP`.
+1. **It reads only the start of the body:** `maybe_inspect_inline_request` reads up to `waf.inspect_post_body_bytes` (default `8 KiB`, capped at `64 KiB`) within a `5s` read timeout. A slower body is refused with `408`, except in `mode = "detect"` or `shadow_mode = true`, where Haldir inspects what has arrived and forwards the request.
+2. **Larger bodies arrive intact:** when a request is clean (or in `mode = "detect"` / `shadow_mode = true`), Haldir puts the bytes it read back in front of the unread `BodyDataStream`, so bodies larger than `inspect_post_body_bytes` reach your upstream byte for byte.
+3. **It decodes by content type and skips binary files:**
+   - `application/x-www-form-urlencoded`: splits up to `256` form fields, reads the rest as one text, looks for NoSQL operators in the names of all fields, and decodes `+` as space on pass 1.
+   - `application/json` and `*+json`: decodes every JSON string inside the peeked prefix, object keys included, and checks it for SQLi/XSS/Shell/SSTI/NoSQLi, without false-positiving on JSON Schema keywords. Nesting depth, repeated keys, and the number of values do not matter. If the JSON is truncated or malformed, the raw prefix is inspected as well. JSON escapes are also decoded in a body with a text, form or missing label, because many backends parse JSON whatever the label says, and in a single query, cookie, form or multipart value that is JSON itself, such as `variables` of GraphQL.
+   - `multipart/form-data` (`waf.inspect_multipart = true`): parses every part inside the peeked prefix, inspecting form field names, `filename="..."` attributes, and text/JSON/XML part bodies while skipping binary file uploads (`image/*`, `video/*`, `audio/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`). A part counts as a file only in the form that common clients send: a non-empty `filename`, ordinary headers, and regular `CRLF` framing from the start of the body. Backends disagree about anything else and may hand it to the application as an ordinary field, whatever its `Content-Type` says, so it is inspected as text. The same goes for text outside the parts and for a body without a usable boundary.
+   - **Binary skips:** passes a file on after its first bytes (`image/*` except SVG, `video/*`, `audio/*`, `font/*`, `application/octet-stream`, `application/offset+octet-stream`, `application/pdf`, `application/zip`, and `application/gzip`). If the body starts with `{` or `[`, it is read as JSON, because many backends parse it whatever the label says. So an upload of a JSON file, for example a notebook with shell commands in it, is inspected as well: add the address of such uploads to `exclude_paths` if you need them. A file with a `Content-Encoding` is read up to the limit first. With more than one `Content-Type` field the body is read, by the first type and by the last, because backends differ in which of them they take.
+   - **Binary data under a text label** (compressed analytics, protobuf, error reports with a recording): a body with control characters that is not valid UTF-8 is no text, so only the pieces of text in it that are at least 16 bytes long are inspected. Form fields are always inspected as a whole.
+   - **Packed and transcoded bodies:** a body with `Content-Encoding: gzip` or `deflate` is inspected as sent and unpacked, up to `inspect_post_body_bytes` of the result, so a compression bomb costs no more than a plain body. JSON, XML and text in UTF-16, UTF-32 or UTF-7 are also inspected as text. Brotli (`br`), Zstandard (`zstd`) and bodies packed twice are not unpacked. Browsers do not pack request bodies on their own, so if your backend accepts these codings and you do not use them, answer `415` in the web server in front.
 
-<span id="shadow-soak-promotion" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+<span id="why-zero-rule" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Shadow-Mode 24h Soak & Promotion
+## Why no rule sets
 
-With Apache, `haldir init --auto` and `install.sh --auto` choose `mode = "inline"`, the only one in which Haldir sees request bodies, and turn their inspection off (`inspect_post_body_bytes = 0`): an editor who saves a post with an embedded video or a script would be contained. The rest of the WAF works as behind the other proxies. To have bodies inspected, set `inspect_post_body_bytes = 8192` and soak first.
+Classic WAFs rely on hundreds of regular-expression signatures (such as the OWASP Core Rule Set). Those can hang on crafted input (`ReDoS`), need constant updates, and misfire on technical prose, JSON or developer traffic.
 
-Before enabling active tarpitting in production, soak `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with flat SIEM JSON logging enabled (`observability.audit_jsonl_path`), then run Haldir's zero-dependency promotion analyzer:
+`[waf]` is written in pure Sans-IO Rust (`haldir-core::waf`) and uses **grammar-aware tokenizers** instead:
 
-```bash
-# Human-readable Markdown GO / REVIEW report
-./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl
+- **No external rule sets or CRS updates:** every detector parses language structure directly, in bounded linear time (`O(n)`).
+- **3-pass bounded percent-decoding:** every inspected slice goes through up to 3 percent-decoding passes, and the detectors read each form on the way: a backend may work on any of them, and one pass too many can hide a payload. That is at most four scans. A stack `[u8; 512]` and zero-copy borrowing keep values without `%`/`+` encoding cheap.
+- **Fuzzed and panic-free:** exercised by `fuzz/fuzz_targets/fuzz_waf.rs` under workspace `#![forbid(unsafe_code)]` and `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`.
 
-# Machine-readable JSON report (or pipe from stdin / journalctl)
-./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl --json
-```
-
-The report summarizes total SIEM events, `ERROR`-level logs, `waf_detection` counts by `waf_kind` and `waf_fingerprint`, top triggering paths, `internal_api_decoy` / `decoy_service_interaction` / `ssh_lateral_movement` counts, and Linux Landlock `sandbox_status` (`enforced` vs `unsupported_kernel`):
-
-- **`GO` verdict:** at least one event in the log, `0` errors, and no unexpected repeated `waf_detection` bursts or held-back decisions on benign application routes — flip `mode = "tarpit"` and reload atomically with `SIGHUP` (`systemctl reload haldir`). If the report has a `Decisions Held Back` table, read it before you also set `shadow_mode = false`.
-- **`REVIEW` verdict:** lists every benign route with repeated triggers as ready-to-paste candidate `exclude_paths` (for example, rich-text editors or webhook endpoints) to inspect and allowlist before promoting. A path with a `[redacted]` part is listed but left out of the ready-to-paste snippet. Repeats that one client spread over several paths are reported as a separate reason. So are `script_probe_flood` and `adaptive_rate_limit`, added up over all paths, with the setting to change if these clients are your customers. No path is suggested for `script_probe_flood`, because excluding one page does not end it on the others. Payload detections (such as `syntactic_xss`) on `/wp-admin`, `/wp-content/`, `/wp-includes/`, `/wp-login.php`, and `/xmlrpc.php` count too, because on a WordPress site they may come from your own editors; path scans and `login_brute_force` there do not. The two pages that take a password are listed, but left out of the snippet. So is the home page: `/` in `exclude_paths` covers every path and switches the WAF off for the whole site.
-
-The `Decisions Held Back` table lists what `shadow_mode` or a detect mode kept from happening: exploit traps, canaries, WAF bridge alerts, Edge AI verdicts and Response DLP. Each row is a visitor who would have been banned or an answer that would have been blocked. Three or more on one path give `REVIEW`, except on paths that scanners ask every site for (`/.env`, `/.git/config` and other hidden files). Edge AI verdicts only become bans if `sentinel.mode` is `"tarpit"` as well.
-
-An empty log gives `REVIEW`: nothing was observed. Clean requests are not logged, so check yourself that the log covers the whole soak.
-
-The report adds up `waf_count`, so coalesced summaries count in full; logs from v0.3.6 and older work unchanged.
-
-For integrating external WAFs (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see [WAF Bridge & Sinks](../waf-sinks/).
+To use an external WAF (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see [WAF Bridge & Sinks](../waf-sinks/).

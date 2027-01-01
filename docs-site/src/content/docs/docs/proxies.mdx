@@ -1,76 +1,65 @@
 ---
 title: Reverse Proxies
-description: 'Put Haldir behind Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy or Kubernetes Ingress: listener layout, trusted headers, and configs that stream the tarpit.'
+description: 'Put Haldir behind Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy or Kubernetes Ingress: pick a mode, copy a hardened config, and learn which headers to trust and what happens when Haldir is down.'
 head:
   - tag: title
     content: 'Haldir with Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy, K8s'
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Tabs, TabItem, Aside, Steps } from '@astrojs/starlight/components';
 import ForwardAuth from '../../../components/diagrams/ForwardAuth.astro';
 import ListenerMap from '../../../components/diagrams/ListenerMap.astro';
 
-<span id="listeners" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+Haldir runs next to the web server you already have. Your proxy keeps serving your site; Haldir decides, request by request, who is a real visitor and who gets trapped. Nothing changes for real users.
 
-## Listener Separation
+There are two ways to connect them:
 
-Isolate data-plane forward-auth checks from control-plane admin endpoints and public deception listeners.
+- **`forward_auth`:** the proxy asks Haldir about each request (`/_haldir/check`) before passing it to your app, and sends trapped visitors to Haldir's maze listener. Haldir never sees request bodies. This is the usual choice.
+- **`inline`:** all traffic flows through Haldir, which forwards clean requests to your app. Haldir then sees bodies and responses, which body inspection, response leak checks and automatic bait injection need.
 
-<ListenerMap />
+## Pick your proxy
 
-| Address (`haldir init`) | Config Key | Exposure & Routes |
-| --- | --- | --- |
-| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only (TCP):** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
-| `/run/haldir/check.sock` *(opt-in)* | `http.check_unix_socket` | **Data-plane only (Unix socket):** serves `/_haldir/check*`, `/healthz`, and `/readyz` over `AF_UNIX` (`0660 haldir:haldir` inside `0750` `RuntimeDirectory=haldir`), bypassing loopback TCP (`+17.3%` RPS, `-59.1%` cache misses vs TCP). Can run alongside `http.check_listen_addr` for seamless TCP failover |
-| `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane, loopback by default (`admin_security_guard` blocks DNS rebinding `421` & CSRF `403`, enforces v2 timestamp HMAC on non-loopback reads):** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/admin/bait-snippet`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
-| `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), optional **HTTP/3 (`h3`/QUIC)** (`enable_http3` + `http3_listen_addr`), **WebSocket (`101`)** pass-through (`enable_websocket`), native PQ-TLS 1.3 (`X25519MLKEM768`, live `SIGHUP` cert rotation), opt-in `[waf]` & fake internal APIs |
-| `127.0.0.1:2222` | `ssh.listen_addr` | **Strict PQ-SSH honeypot:** `russh` Ubuntu 24.04 VFS shell, passive lateral-movement auditing, live `SIGHUP` policy reload, and pre-banner slow tarpit |
-| *(opt-in)* `:6379`/`:3306`/`:5432`/`:9200` | `[decoy_services]` | **Opt-in Network Decoy Services (`enabled = false` default):** bounded Redis, MySQL, PostgreSQL v3, and Elasticsearch deception listeners with live `SIGHUP` reload (see [Parallel Deception](../parallel-deception/#parallel-deception)) |
+| Proxy | Mode | If Haldir is stopped | Notes |
+| --- | --- | --- | --- |
+| [Nginx](#nginx) | `forward_auth` (`auth_request`) | Requests go to the app | |
+| [Caddy](#caddy) | `forward_auth` | Requests go to the app | Caddy 2.10.2 or later |
+| [Apache2](#apache2) | `inline` | Requests go to the app | Apache 2.4.47 or later, standard modules only |
+| [Traefik](#traefik) | `forwardAuth`, or `inline` with failover | **`500` for every visitor** with `forwardAuth` | Use the inline failover to survive a stopped Haldir |
+| [Envoy](#envoy) | `forward_auth` (`ext_authz`) | Requests go to the app | Trapped visitors get a plain `403`, not the maze |
+| [HAProxy](#haproxy) | `forward_auth` (Lua action) | Requests go to the app | Needs a build with Lua (`USE_LUA`) |
+| [Kubernetes](#kubernetes-ingress-nginx) | `forward_auth` (ingress-nginx snippets) | Requests go to the app after 50 ms | The `ingress-nginx` project is archived |
 
-These are the addresses `haldir init` writes. With a key left out of `haldir.toml`, `http.listen_addr` and `ssh.listen_addr` bind `0.0.0.0`, and without `http.check_listen_addr` the checks are served on the admin listener. Keep the admin listener on loopback or a private management interface.
+## Quick start
 
-<span id="anti-spoofing" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+<Steps>
 
-## Anti-Spoofing & Fail-Open
+1. **Print the config for your proxy.** The installer prints any of the seven, or writes all of them to a folder, without root and without installing anything:
 
-Forward-auth routing must trust only Haldir's upstream response headers and disable proxy response buffering.
+   ```bash title="Generate hardened reverse-proxy configs"
+   sh install.sh --print-proxy nginx              # nginx|caddy|apache|traefik|envoy|haproxy|k8s
+   sh install.sh --dry-run --proxy all --proxy-out ./proxies   # writes all seven snippets, installs nothing
+   ```
 
-<ForwardAuth />
+2. **Adjust the addresses.** The configs assume your app on `127.0.0.1:3000`, the Haldir check listener on `127.0.0.1:9091` and the maze listener on `127.0.0.1:8080`, which is what `haldir init` writes.
 
-<Aside type="caution" title="Never Read Client Request Headers & Strip Hop-by-Hop Abuse">
-Always capture `$upstream_http_x_haldir_action` (from Haldir's `/_haldir/check` response)—never `$http_x_haldir_action`, which any client can spoof. Strip client-supplied `Connection`, `X-JA4`, and `X-Haldir-*` headers before forwarding (for a WebSocket, set `Connection: Upgrade` yourself), overwrite or strip `X-Original-URI` and `X-Original-Method`, overwrite or remove `X-Haldir-Client-IP`, `X-Forwarded-For` and `X-Real-IP` ([why](#nat-proxy-v2)), keep `proxy_intercept_errors off` so real upstream `403`s pass through untouched, disable buffering (`proxy_buffering off` / `flush_interval -1`) for streaming tarpits, and bound each check (`50ms` to connect, `250ms` to answer). Forward only standard RFC 8288 `Link` and `X-Request-Id` to clients for zero Haldir wire fingerprints.
-</Aside>
+3. **Trust your proxy.** If the proxy runs on another machine, in a container or in Kubernetes, add its address to `trusted_proxies` in `haldir.toml` ([why](#anti-spoofing)).
 
-Haldir believes these headers only from an address in `trusted_proxies`. The default is loopback, which fits a proxy on the same machine. A proxy on another machine, in a container or in a Kubernetes cluster has to be added. Otherwise attacks in the URL are not seen, all its visitors count as one address, and a ban for one of them hits everyone. Haldir logs `a check came from a proxy that is not in trusted_proxies` once a minute while that is so.
+4. **Reload the proxy and check.** Run `sudo haldir doctor`. Make sure `shadow_mode = false` before you expect anyone to be blocked ([details](#nat-proxy-v2)).
 
-What a visitor gets when Haldir gives no answer, for example during a restart or an upgrade. A `block` or `tarpit` answer is honoured in every case, and only requests that have not reached your app yet are passed on, so an order is never sent twice.
-
-| Proxy | Haldir stopped | Haldir accepts connections but hangs |
-| --- | --- | --- |
-| Caddy, Nginx, HAProxy, Envoy | Request goes to the app | Request goes to the app after `250ms` |
-| Kubernetes NGINX Ingress | Request goes to the app after `50ms` | Request goes to the app after `250ms` |
-| Apache2 (inline) | Request goes to the app; requests in flight at that moment can get a `502` | **Error after `ProxyTimeout` (`30s`).** Haldir may already have passed the request on, so it cannot be sent again |
-| Traefik (`forwardAuth`) | **`500` for every visitor** | **`500` after `30s`** |
-
-The configs below pass WebSockets on to the app, and, except on Kubernetes, no other protocol switch (`Upgrade: h2c`, for example). The opening request is checked like any other; the messages after it are not. Nginx and Apache2 close a WebSocket after 60 seconds without a message, which is their own default (`proxy_read_timeout`, `Timeout`). The Kubernetes config leaves `Connection` and `Upgrade` to the ingress controller, which passes every `Upgrade`. If your app accepts `h2c`, switch that off in the app: after the switch, Haldir no longer sees the requests on that connection. Its project, `ingress-nginx`, was archived in March 2026 and gets no more security updates.
-
-Traefik's `forwardAuth` cannot fail open. Its config describes an alternative with Haldir inline behind a health-checked `failover` service, which limits errors to about two seconds after Haldir stops.
-
-While Haldir does not answer, nobody is checked, including visitors who are already banned. Bans applied by the firewall or XDP stay active. On HAProxy, a request with more than 80 headers or 12 kB of headers and URI is refused during that time, because it could be padded to skip the check.
+</Steps>
 
 <span id="snippets" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Hardened Proxy Snippets
+## Proxy configs
 
-Print any single config or export all seven directly from the installer without root privileges.
+Each config below strips headers a visitor could forge, asks Haldir about every request, streams the maze without buffering, and fails open where the proxy allows it. Copy it as is, then change the addresses.
 
-```bash title="Generate hardened reverse-proxy configs"
-sh install.sh --print-proxy nginx              # nginx|caddy|apache|traefik|envoy|haproxy|k8s
-sh install.sh --dry-run --proxy all --proxy-out ./proxies   # writes all seven snippets, installs nothing
-```
+### Nginx
 
-<Tabs>
-  <TabItem label="Nginx">
+Uses `auth_request`, which accepts only `2xx`, `401` and `403` from Haldir. The config keeps Haldir's `403`, reads the decision from Haldir's *response* header, and lets your app's own `403`s pass untouched.
+
+If Haldir is stopped or takes longer than 250 ms, the request goes to the app. WebSockets are closed after 60 seconds without a message (nginx's own `proxy_read_timeout` default).
+
 ```nginx title="nginx.conf"
 # Haldir universal auth_request integration for Nginx
 # Note: ngx_http_auth_request_module accepts only 2xx/401/403 (mapping 418 to HTTP 500),
@@ -198,8 +187,13 @@ server {
     }
 }
 ```
-  </TabItem>
-  <TabItem label="Caddy">
+
+### Caddy
+
+Needs **Caddy 2.10.2 or later**: 2.6 to 2.9 crash while loading this file, and Debian 13 ships 2.6.2, so install Caddy from its own package repository. The `route` block makes sure forged headers are stripped *before* `forward_auth` runs.
+
+If Haldir is stopped or takes longer than 250 ms, the request goes to the app without a verdict.
+
 ```text title="Caddyfile"
 # Haldir universal forward_auth integration for Caddy 2.10.2+
 # (Older ones do not work with this file: 2.6 to 2.9 crash while loading it. The package of Debian 13
@@ -328,8 +322,17 @@ example.internal {
 	}
 }
 ```
-  </TabItem>
-  <TabItem label="Apache2">
+
+### Apache2
+
+Apache runs Haldir **inline** (`mode = "inline"`): requests flow through Haldir on `127.0.0.1:8080` to your app on `127.0.0.1:3000`. It needs **Apache 2.4.47 or later** and only standard modules (`mod_proxy`, `mod_proxy_http`, `mod_proxy_balancer`, `mod_lbmethod_byrequests`, `mod_headers`).
+
+If Haldir is stopped, requests go to the app; requests in flight at that moment can get a `502`. If Haldir accepts connections but hangs, visitors get an error after `ProxyTimeout` (30 s), because Haldir may already have passed the request on.
+
+<Aside type="note" title="Request bodies under Apache">
+With Apache, `haldir init --auto` turns WAF body inspection off by default. See [the Zero-Rule WAF soak](../zero-rule-waf/#shadow-soak-promotion) to turn it on.
+</Aside>
+
 ```apache title="apache2.conf"
 # Haldir universal reverse-proxy integration for Apache HTTP Server 2.4.47+
 # (2.4.40 to 2.4.46 do not know `upgrade=websocket`: remove it there and do without WebSockets.)
@@ -386,8 +389,15 @@ example.internal {
     ProxyPassReverse / http://127.0.0.1:3000/
 </VirtualHost>
 ```
-  </TabItem>
-  <TabItem label="Traefik">
+
+### Traefik
+
+For Traefik v3. The check uses `?tarpit_status=418`, so the `errors` middleware catches only Haldir's tarpit decisions, never your app's `403`s.
+
+<Aside type="caution" title="Traefik's forwardAuth cannot fail open">
+While Haldir is stopped, every visitor gets a `500`; while it hangs, every visitor waits 30 s for that `500`. To survive a stopped Haldir, run it inline behind Traefik's health-checked `failover` service, as described at the top of the file. Errors then last only about two seconds after Haldir stops.
+</Aside>
+
 ```yaml title="traefik.yml"
 # Haldir universal forwardAuth integration for Traefik v3
 # Uses ?tarpit_status=418 so the errors middleware catches ONLY Haldir tarpit decisions
@@ -495,8 +505,13 @@ http:
         servers:
           - url: "http://127.0.0.1:8080"
 ```
-  </TabItem>
-  <TabItem label="Envoy">
+
+### Envoy
+
+Uses the `ext_authz` HTTP filter with `failure_mode_allow: true`, so a stopped, slow (over 0.25 s) or failing Haldir lets the request through to the app, once.
+
+Envoy returns denials directly to the client as a plain `403`. To send tarpit decisions to the maze listener instead, use Caddy, Nginx or Traefik, or add an Envoy Lua/Wasm filter.
+
 ```yaml title="envoy.yaml"
 # Haldir ext_authz HTTP integration for Envoy Proxy (v3)
 # Assumes:
@@ -631,8 +646,13 @@ static_resources:
                   address:
                     socket_address: { address: 127.0.0.1, port_value: 8080 }
 ```
-  </TabItem>
-  <TabItem label="HAProxy">
+
+### HAProxy
+
+HAProxy has no built-in auth subrequest, so the check is a small Lua action, included in the file as `#lua` comment lines. It needs an HAProxy built with `USE_LUA` (see `haproxy -vv`). Trapped visitors reach the maze listener over PROXY protocol v2, so Haldir needs `proxy_protocol_v2 = true` there.
+
+If Haldir is stopped, answers `5xx` or takes longer than 250 ms, the request goes to the app, once. The exception: while Haldir gives no answer, a request with more than 80 headers or 12 kB of headers and URI is refused, because it could be padded to skip the check.
+
 ```text title="haproxy.cfg"
 # Haldir integration for HAProxy (PROXY protocol v2 + /_haldir/check routing)
 # Assumes:
@@ -749,8 +769,17 @@ backend haldir_tarpit
 ```
 
 The Lua action is included in the file as `#lua` comment lines. Extract it with the `sed` command shown there; HAProxy does not start until `/etc/haproxy/haldir_check.lua` exists.
-  </TabItem>
-  <TabItem label="Kubernetes">
+
+### Kubernetes (ingress-nginx)
+
+For the Kubernetes NGINX Ingress Controller, using `configuration-snippet` and `server-snippet` annotations. Read the comments at the top of the file before you apply it:
+
+- Haldir must trust the ingress controller's pod addresses (`trusted_proxies`).
+- The controller's Service needs `externalTrafficPolicy: Local`, so it sees each visitor's address.
+- The controller's ConfigMap must allow snippets, which lets anyone who may create an Ingress change the controller's configuration for the whole cluster. Haldir in front of the app with `mode = "inline"` needs neither.
+
+If Haldir is stopped, requests go to the app after 50 ms. The `ingress-nginx` project was archived in March 2026 and gets no more security updates.
+
 ```yaml title="ingress.yaml"
 # Haldir external auth integration for Kubernetes NGINX Ingress Controller
 # Uses auth_request_set $haldir_action $upstream_http_x_haldir_action (from Haldir's auth
@@ -868,70 +897,157 @@ spec:
                 port:
                   number: 3000
 ```
-  </TabItem>
-</Tabs>
+
+<span id="listeners" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Listeners and ports
+
+Haldir keeps the per-request check, the admin endpoints and the public decoys on separate listeners, so a proxy that can reach the check cannot reach the admin API.
+
+<ListenerMap />
+
+| Address (`haldir init`) | Config Key | Exposure & Routes |
+| --- | --- | --- |
+| `127.0.0.1:9091` | `http.check_listen_addr` | **Data-plane only (TCP):** serves `/_haldir/check*` plus `/healthz` and `/readyz` (zero access to `/metrics`, admin, or ingest routes) |
+| `/run/haldir/check.sock` *(opt-in)* | `http.check_unix_socket` | **Data-plane only (Unix socket):** serves `/_haldir/check*`, `/healthz`, and `/readyz` over `AF_UNIX` (`0660 haldir:haldir` inside `0750` `RuntimeDirectory=haldir`), bypassing loopback TCP (`+17.3%` RPS, `-59.1%` cache misses vs TCP). Can run alongside `http.check_listen_addr` for seamless TCP failover |
+| `127.0.0.1:9090` | `http.admin_listen_addr` | **Control-plane, loopback by default (`admin_security_guard` blocks DNS rebinding `421` & CSRF `403`, enforces v2 timestamp HMAC on non-loopback reads):** `/healthz`, `/readyz`, `/metrics`, `/_haldir/admin/bans`, `/_haldir/admin/unban`, `/_haldir/admin/bait-snippet`, `/_haldir/ingest/canary-trip`, `/_haldir/ingest/waf-alert` |
+| `127.0.0.1:8080` | `http.listen_addr` | **Tarpit / inline proxy:** HTTP/1.0, HTTP/1.1, HTTP/2 (`h2`/`h2c`), optional **HTTP/3 (`h3`/QUIC)** (`enable_http3` + `http3_listen_addr`), **WebSocket (`101`)** pass-through (`enable_websocket`), native PQ-TLS 1.3 (`X25519MLKEM768`, live `SIGHUP` cert rotation), opt-in `[waf]` & fake internal APIs |
+| `127.0.0.1:2222` | `ssh.listen_addr` | **Strict PQ-SSH honeypot:** `russh` Ubuntu 24.04 VFS shell, passive lateral-movement auditing, live `SIGHUP` policy reload, and pre-banner slow tarpit |
+| *(opt-in)* `:6379`/`:3306`/`:5432`/`:9200` | `[decoy_services]` | **Opt-in Network Decoy Services (`enabled = false` default):** bounded Redis, MySQL, PostgreSQL v3, and Elasticsearch deception listeners with live `SIGHUP` reload (see [Parallel Deception](../parallel-deception/#parallel-deception)) |
+
+These are the addresses `haldir init` writes. If a key is left out of `haldir.toml`, `http.listen_addr` and `ssh.listen_addr` bind `0.0.0.0`, and without `http.check_listen_addr` the checks are served on the admin listener.
+
+Keep the admin listener on loopback or a private management interface.
+
+<span id="anti-spoofing" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Trusted headers and fail-open
+
+A forward-auth setup must trust only the headers in Haldir's *response*, never headers the visitor sent, and must not buffer the maze.
+
+<ForwardAuth />
+
+<Aside type="caution" title="Rules every proxy config must follow">
+The configs above already do all of this. If you write your own, follow every rule:
+
+- Read the decision from `$upstream_http_x_haldir_action` (Haldir's `/_haldir/check` response), never from `$http_x_haldir_action`, which any client can forge.
+- Strip client-supplied `Connection`, `X-JA4` and `X-Haldir-*` headers before forwarding. For a WebSocket, set `Connection: Upgrade` yourself.
+- Overwrite or strip `X-Original-URI` and `X-Original-Method`. Overwrite or remove `X-Haldir-Client-IP`, `X-Forwarded-For` and `X-Real-IP` ([why](#nat-proxy-v2)).
+- Keep `proxy_intercept_errors off` so your app's real `403`s pass through untouched.
+- Turn off buffering (`proxy_buffering off` / `flush_interval -1`) so the maze streams.
+- Bound each check: 50 ms to connect, 250 ms to answer.
+- Forward only the standard RFC 8288 `Link` and `X-Request-Id` headers to clients, so responses carry no Haldir fingerprint.
+</Aside>
+
+### Trust your proxy
+
+Haldir believes client-address headers only from an address in `trusted_proxies`. The default is loopback, which fits a proxy on the same machine.
+
+A proxy on another machine, in a container or in a Kubernetes cluster has to be added. Otherwise attacks in the URL are not seen, all its visitors count as one address, and a ban for one of them hits everyone. Haldir logs `a check came from a proxy that is not in trusted_proxies` once a minute while that is so.
+
+### When Haldir does not answer
+
+This is what a visitor gets when Haldir gives no answer, for example during a restart or an upgrade. A `block` or `tarpit` answer is honoured in every case. Only requests that have not reached your app yet are passed on, so an order is never sent twice.
+
+| Proxy | Haldir stopped | Haldir accepts connections but hangs |
+| --- | --- | --- |
+| Caddy, Nginx, HAProxy, Envoy | Request goes to the app | Request goes to the app after `250ms` |
+| Kubernetes NGINX Ingress | Request goes to the app after `50ms` | Request goes to the app after `250ms` |
+| Apache2 (inline) | Request goes to the app; requests in flight at that moment can get a `502` | **Error after `ProxyTimeout` (`30s`).** Haldir may already have passed the request on, so it cannot be sent again |
+| Traefik (`forwardAuth`) | **`500` for every visitor** | **`500` after `30s`** |
+
+Traefik's `forwardAuth` cannot fail open. Its config describes an alternative with Haldir inline behind a health-checked `failover` service, which limits errors to about two seconds after Haldir stops.
+
+While Haldir does not answer, nobody is checked, including visitors who are already banned. Bans applied by the firewall or XDP stay active. On HAProxy, a request with more than 80 headers or 12 kB of headers and URI is refused during that time, because it could be padded to skip the check.
+
+### WebSockets and protocol upgrades
+
+The configs pass WebSockets on to the app and, except on Kubernetes, no other protocol switch (`Upgrade: h2c`, for example). The opening request is checked like any other; the messages after it are not.
+
+Nginx and Apache2 close a WebSocket after 60 seconds without a message, which is their own default (`proxy_read_timeout`, `Timeout`). The Kubernetes config leaves `Connection` and `Upgrade` to the ingress controller, which passes every `Upgrade`.
+
+If your app accepts `h2c`, switch that off in the app: after the switch, Haldir no longer sees the requests on that connection.
 
 <span id="unix-socket" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Unix Domain Socket (`http.check_unix_socket`)
+## Faster checks over a Unix socket
 
-When your reverse proxy runs on the same Linux host as Haldir, bind a local Unix domain socket for `/_haldir/check*` to skip the loopback TCP stack (`+17.3%` throughput and `-59.1%` CPU cache misses in Proxmox KVM benchmarks — **`79,053 req/s`**, `0.832 ms` p50 on 2 cores with WAF + exploit traps + Landlock `ABI::V5`).
+When your proxy runs on the same Linux host as Haldir, it can reach `/_haldir/check*` over a local Unix socket instead of loopback TCP. In Proxmox KVM benchmarks that gave 17% more throughput and 59% fewer CPU cache misses: ~79k checks/s on 2 cores, with the WAF, exploit traps and Landlock on.
 
-1. **Enable `http.check_unix_socket` in `haldir.toml`** (keep `check_listen_addr = "127.0.0.1:9091"` active as well if you want automatic TCP failover during upgrades or container redeploys):
+<Steps>
 
-```toml title="haldir.toml (Unix socket check listener)"
-[http]
-check_listen_addr = "127.0.0.1:9091"
-check_unix_socket = "/run/haldir/check.sock"
-```
+1. **Turn on `http.check_unix_socket` in `haldir.toml`.** Keep `check_listen_addr = "127.0.0.1:9091"` as well if you want automatic TCP failover during upgrades or container redeploys:
 
-2. **Grant the proxy worker group access to `haldir`** (`haldir.service` creates `/run/haldir` at `0750` via `RuntimeDirectory=haldir` and `RuntimeDirectoryMode=0750`, and Haldir binds the socket under serialized `umask(0o007)` with mode `0660 haldir:haldir`; pre-Tokio Landlock `ABI::V5` automatically adds the socket parent directory to non-execute `rw_paths`):
+   ```toml title="haldir.toml (Unix socket check listener)"
+   [http]
+   check_listen_addr = "127.0.0.1:9091"
+   check_unix_socket = "/run/haldir/check.sock"
+   ```
 
-```bash title="Native systemd proxy (Nginx or Caddy)"
-sudo usermod -aG haldir caddy        # or www-data / nginx
-sudo systemctl restart haldir caddy  # restart once so the proxy picks up the `haldir` group
-ls -la /run/haldir/check.sock        # srw-rw---- 1 haldir haldir ... /run/haldir/check.sock
-```
+2. **Give the proxy's worker group access to `haldir`.** `haldir.service` creates `/run/haldir` with mode `0750` (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750`). Haldir creates the socket under `umask(0o007)` with mode `0660 haldir:haldir`, and Landlock automatically allows its parent directory (read-write, no execute).
 
-For a **Dockerized reverse proxy** (e.g. Caddy or Nginx running as a non-root container user on the same host), mount `/run/haldir:/run/haldir` and pass the host's numeric `haldir` GID via `group_add` (`getent group haldir | cut -d: -f3`):
+   <Tabs>
+     <TabItem label="Proxy on the host (systemd)">
+   ```bash title="Native systemd proxy (Nginx or Caddy)"
+   sudo usermod -aG haldir caddy        # or www-data / nginx
+   sudo systemctl restart haldir caddy  # restart once so the proxy picks up the `haldir` group
+   ls -la /run/haldir/check.sock        # srw-rw---- 1 haldir haldir ... /run/haldir/check.sock
+   ```
+     </TabItem>
+     <TabItem label="Proxy in Docker">
+   For a proxy running as a non-root container user on the same host (such as Caddy or Nginx), mount `/run/haldir:/run/haldir` and pass the host's numeric `haldir` GID via `group_add` (`getent group haldir | cut -d: -f3`):
 
-```yaml title="docker-compose.yml (Dockerized proxy sharing /run/haldir)"
-services:
-  caddy:
-    volumes:
-      - /run/haldir:/run/haldir
-    group_add:
-      - "992"   # replace with `getent group haldir | cut -d: -f3` on your host
-```
+   ```yaml title="docker-compose.yml (Dockerized proxy sharing /run/haldir)"
+   services:
+     caddy:
+       volumes:
+         - /run/haldir:/run/haldir
+       group_add:
+         - "992"   # replace with `getent group haldir | cut -d: -f3` on your host
+   ```
+     </TabItem>
+   </Tabs>
 
-3. **Point your reverse proxy at `/run/haldir/check.sock`**:
+3. **Point your proxy at `/run/haldir/check.sock`**, with TCP as a fallback:
 
-```nginx title="nginx.conf (Unix socket upstream)"
-upstream haldir_check {
-    server unix:/run/haldir/check.sock;
-    server 127.0.0.1:9091 backup;
-    keepalive 32;
-}
-```
+   <Tabs>
+     <TabItem label="Nginx">
+   ```nginx title="nginx.conf (Unix socket upstream)"
+   upstream haldir_check {
+       server unix:/run/haldir/check.sock;
+       server 127.0.0.1:9091 backup;
+       keepalive 32;
+   }
+   ```
+     </TabItem>
+     <TabItem label="Caddy">
+   ```text title="Caddyfile (Unix socket + TCP fallback)"
+   forward_auth @haldir_check unix//run/haldir/check.sock 127.0.0.1:9091 {
+   	uri /_haldir/check
+   	lb_policy first
+   	lb_try_duration 100ms
+   	# keep the same copy_headers, header_up, handle_response, and transport http timeouts
+   }
+   ```
+     </TabItem>
+   </Tabs>
 
-```text title="Caddyfile (Unix socket + TCP fallback)"
-forward_auth @haldir_check unix//run/haldir/check.sock 127.0.0.1:9091 {
-	uri /_haldir/check
-	lb_policy first
-	lb_try_duration 100ms
-	# keep the same copy_headers, header_up, handle_response, and transport http timeouts
-}
-```
+</Steps>
 
-<Aside type="note" title="Hardened Socket Lifecycle">
-  Config validation requires an absolute path `<= 100` bytes with no `..` segments or control bytes. At startup Haldir refuses non-socket paths (regular files, symlinks, directories) and refuses to unlink a live listening socket (verified via non-blocking connect probe); on shutdown it verifies `(dev, ino)` before removing the socket so a restarted instance's socket is never deleted. Because `AF_UNIX` has no remote IP, Haldir assigns loopback `PeerInfo` (`127.0.0.1`), which honors `X-Haldir-Client-IP` / `X-Forwarded-For` / `X-Real-IP` only when loopback is in `trusted_proxies`. Changing `http.check_unix_socket` requires a restart (`haldir_config_restart_required`).
+<Aside type="note" title="Socket safety">
+  Config validation requires an absolute path of at most 100 bytes, with no `..` segments or control bytes. At startup Haldir refuses paths that are not sockets (regular files, symlinks, directories) and refuses to remove a socket that is still listening (checked with a non-blocking connect). On shutdown it checks `(dev, ino)` before removing the socket, so it never deletes the socket of a restarted instance.
+
+  Because `AF_UNIX` has no remote IP, Haldir treats the peer as loopback (`127.0.0.1`). It honours `X-Haldir-Client-IP` / `X-Forwarded-For` / `X-Real-IP` only when loopback is in `trusted_proxies`. Changing `http.check_unix_socket` requires a restart (`haldir_config_restart_required`).
 </Aside>
 
 <span id="universal-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Universal 13-Stack Bait Injection
+## Bait injection
 
-In `inline` mode with `http.inject_web_canaries = true`, Haldir negotiates `Accept-Encoding: identity` on local HTML `GET` upstream requests, appends RFC 8288 `Link` + `X-Request-Id`, and injects polymorphic neutral HTML comments, off-screen anchors, and JSON-LD bait into whole pages automatically (and optionally a small object into JSON bodies when `http.inject_json_canaries = true`). In `forward_auth` mode, `/_haldir/check` emits `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`, and you can emit signed zero-fingerprint HTML/header bait for any backend or proxy (respecting `http.bait_path_prefix`):
+Bait is what AI agents find and act on: a hidden link, a comment, a canary. Haldir adds it differently per mode.
+
+- **`inline` with `http.inject_web_canaries = true`:** Haldir asks the upstream for uncompressed HTML (`Accept-Encoding: identity` on local HTML `GET`s), adds RFC 8288 `Link` and `X-Request-Id` headers, and injects varied neutral HTML comments, off-screen anchors and JSON-LD bait into whole pages automatically. With `http.inject_json_canaries = true` it also adds a small object to JSON bodies.
+- **`forward_auth`:** `/_haldir/check` returns `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`. For page bait, generate a signed, fingerprint-free snippet for your backend or proxy with `haldir emit-bait` (it respects `http.bait_path_prefix`). 13 formats are available:
 
 ```bash title="Emit passive bait for 13 stacks"
 # Formats: html|nginx|caddy|wordpress|laravel|express|nextjs|fastapi|django|go|spring|aspnet|rails
@@ -945,13 +1061,15 @@ Include it in the `location` that has `proxy_pass`. That location then ignores e
 
 <span id="nat-proxy-v2" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## NAT-Safe Sessions & PROXY v2
+## Client addresses, NAT and PROXY v2
 
-Scope forwarding headers to `trusted_proxies`, isolate shared NAT via `ActorKey::Session`, and enable HAProxy `send-proxy-v2`.
+Haldir has to know each visitor's real address to ban the right one. This section covers which forwarding headers it trusts, how it keeps offices and mobile networks behind one IP apart (`ActorKey::Session`), and HAProxy's PROXY v2.
 
-`nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP. Both modes default to `shadow_mode = true` when the key is not set, so check that it is `false` before expecting a block (`haldir init` writes `shadow_mode = false`). In `forward_auth`, set `http.auto_camouflage = true` with `http.camouflage_probe_url` so the `:8080` maze mirrors your live site's styling.
+- `nat_safe_inline_blocking` applies in `mode = "inline"` or `"forward_auth"`; in the default `standalone` mode bans stay keyed by IP.
+- Both modes default to `shadow_mode = true` when the key is not set, so check that it is `false` before expecting a block (`haldir init` writes `shadow_mode = false`).
+- In `forward_auth`, set `http.auto_camouflage = true` with `http.camouflage_probe_url` so the `:8080` maze mirrors your live site's styling.
 
-```toml title="haldir.toml"
+```toml title="haldir.toml (trusted proxies, NAT safety, PROXY v2, protocols)"
 trusted_proxies = ["127.0.0.1/8", "::1/128", "10.0.0.0/8"]
 nat_safe_inline_blocking = true
 
@@ -970,7 +1088,49 @@ enable_websocket = true    # inline 101 Switching Protocols tunnel (default true
 proxy_protocol_v2 = true   # optional TCP PROXY v2 for L4 load balancers
 ```
 
-An SSH connection from an address in `trusted_proxies` that names no client is recorded but never banned, because the ban would hit everyone behind that proxy. The log warns once a minute. Let the proxy send PROXY protocol v2 and set `ssh.proxy_protocol_v2 = true`. If attackers can come from such an address directly, list only the proxies themselves instead of a whole network such as `10.0.0.0/8`.
+An SSH connection from an address in `trusted_proxies` that names no client is recorded but never banned, because the ban would hit everyone behind that proxy. The log warns once a minute. Let the proxy send PROXY protocol v2 and set `ssh.proxy_protocol_v2 = true`.
+
+If attackers can come from such an address directly, list only the proxies themselves instead of a whole network such as `10.0.0.0/8`.
+
+### Declare every proxy in front of an inline Haldir
+
+In `inline` mode, one client address holds at most a quarter of `http.inline_proxy_permits` (256 of 1024, or of the current number, see below) at a time; requests beyond that get `503`. Clients in `allowlist_cidrs` are exempt. An office or mobile network that reaches you through one address (NAT) counts as one client. `haldir_inline_shed_per_ip_total` counts the requests refused this way.
+
+<Aside type="caution" title="A missing proxy makes all visitors look like one">
+If a proxy or load balancer in front of Haldir is missing from `trusted_proxies`, or does not send the visitor's address (`X-Forwarded-For`, `X-Real-IP`, `X-Haldir-Client-IP` or PROXY v2), all your visitors look like one client. They share that quarter, a ban meant for one can hit all of them, and during an attack that fills the processors they get no more of them than a single attacker does.
+</Aside>
+
+The address may carry a port (`203.0.113.9:50123`), as Azure Application Gateway writes it.
+
+**Overwrite or remove all three headers**, not only the one your proxy uses. Haldir believes the first that is present: `X-Haldir-Client-IP`, then `X-Forwarded-For`, then `X-Real-IP`. If your proxy sets only `X-Forwarded-For` and passes on an `X-Haldir-Client-IP` that the visitor wrote, the visitor chooses the address that is banned, allowed and counted: they can get others banned, or use an address from your `allowlist_cidrs`. In nginx:
+
+```nginx title="nginx.conf (overwrite all three client-address headers)"
+proxy_set_header X-Haldir-Client-IP $remote_addr;
+proxy_set_header X-Real-IP          $remote_addr;
+proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;  # adds it at the end, from where Haldir reads
+```
+
+A cloud load balancer often cannot remove headers. Then name the one that it writes, and Haldir reads no other, in `inline` and in `forward_auth` mode. A reload is enough:
+
+```toml title="haldir.toml (read only one client-address header)"
+[http]
+client_ip_header = "X-Forwarded-For"   # or "X-Real-IP", "X-Haldir-Client-IP"
+```
+
+Without this setting, Haldir warns in its log at most once a minute when the headers of a trusted proxy name different visitors, and counts these requests in `haldir_client_ip_headers_differ_total`.
+
+### Timeouts and capacity in inline mode
+
+A response or WebSocket tunnel of which the client reads nothing for 60 seconds is ended with an error. Streams on which your app is quiet (SSE, long polling) are not timed out.
+
+When half of the places are taken, a client that keeps Haldir waiting for more than 10 seconds makes way for the next request. When all are taken, 2 seconds are enough, or the client that holds most gives one up; a slow line that carries data does not count as waiting.
+
+How many requests Haldir handles at a time follows from the memory. While there is memory, Haldir takes in up to `http.inline_proxy_permits` requests (at most 832 with 512 MB and 320 with 256 MB; with HTTP/3, 640 and 128). When its own memory or that of the machine runs short, there are fewer, so that your site keeps what it needs. Both numbers are logged at startup.
+
+The installer's unit allows Haldir half of the machine (`MemoryMax=50%`), and a container has its own limit. The limit is read once at startup; restart Haldir after changing it.
+
+- Units that the installer wrote before v0.3.12 have `MemoryMax=512M`: run the new installer with `--systemd` once, or use `systemctl edit haldir` with `[Service]` and `MemoryMax=50%`.
+- In a container with systemd (LXC, as on Proxmox), `50%` would mean half of the host. There the installer writes half of the container's memory as a number, so run it with `--systemd` again when you change the size.
 
 ### Renewing the certificate
 
@@ -989,34 +1149,9 @@ systemctl reload haldir
 
 `haldir_tls_certificate_expiry_timestamp_seconds` is the end of the certificate in use, and the alert `HaldirTlsCertificateExpires` fires ten days before.
 
-<Aside type="caution" title="Declare every proxy in front of an inline Haldir">
-In `inline` mode one client address holds at most a quarter of `http.inline_proxy_permits` (256 of 1024, or of as many as there are now, see below) at a time; requests beyond that get `503`. Clients in `allowlist_cidrs` are exempt. An office or mobile network that reaches you through one address (NAT) counts as one client. If a proxy or load balancer in front of Haldir is missing from `trusted_proxies`, or does not send the visitor's address (`X-Forwarded-For`, `X-Real-IP`, `X-Haldir-Client-IP` or PROXY v2), all your visitors look like one client: they share that quarter, a ban meant for one can hit all of them, and during an attack that fills the processors they get no more of them than a single attacker does. `haldir_inline_shed_per_ip_total` counts the requests refused this way. The address may carry a port (`203.0.113.9:50123`), as Azure Application Gateway writes it.
-
-The proxy has to **overwrite or remove all three headers**, not only the one it uses. Haldir believes the first that is there: `X-Haldir-Client-IP`, then `X-Forwarded-For`, then `X-Real-IP`. If your proxy sets only `X-Forwarded-For` and passes on an `X-Haldir-Client-IP` that the visitor wrote, the visitor chooses the address that is banned, allowed and counted: he can get others banned, or use an address from your `allowlist_cidrs`. In nginx:
-
-```nginx
-proxy_set_header X-Haldir-Client-IP $remote_addr;
-proxy_set_header X-Real-IP          $remote_addr;
-proxy_set_header X-Forwarded-For    $proxy_add_x_forwarded_for;  # adds it at the end, from where Haldir reads
-```
-
-A cloud load balancer often cannot remove headers. Then name the one that it writes, and Haldir reads no other, in `inline` and in `forward_auth` mode. A reload is enough:
-
-```toml title="haldir.toml"
-[http]
-client_ip_header = "X-Forwarded-For"   # or "X-Real-IP", "X-Haldir-Client-IP"
-```
-
-Without this setting, Haldir warns in its log at most once a minute when the headers of a trusted proxy name different visitors, and counts these requests in `haldir_client_ip_headers_differ_total`.
-
-A response or WebSocket tunnel of which the client reads nothing for 60 seconds is ended with an error. Streams on which your app is quiet (SSE, long polling) are not timed out.
-
-When half of the places are taken, a client that keeps Haldir waiting for more than 10 seconds makes way for the next request. When all are taken, 2 seconds are enough, or the client that holds most gives one up; a slow line that carries data does not count as waiting. How many requests Haldir handles at a time follows from the memory. The unit of the installer allows it half of the machine (`MemoryMax=50%`), and a container has its own limit. While there is memory, Haldir takes in up to `http.inline_proxy_permits` requests (at most 832 with 512 MB and 320 with 256 MB; with HTTP/3 640 and 128). When its own memory or that of the machine runs short, there are fewer, so that your site keeps what it needs. Both numbers are logged at the start. Units that the installer wrote before v0.3.12 have `MemoryMax=512M`: run the new installer with `--systemd` once, or use `systemctl edit haldir` with `[Service]` and `MemoryMax=50%`. In a container with systemd (LXC, as on Proxmox) `50%` would mean half of the host: there the installer writes half of the container's memory as a number, so run it with `--systemd` again when you change the size. The limit is read once at the start; restart Haldir after changing it.
-</Aside>
-
 <span id="inline-host" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Host & HTTPS Behind an Inline Haldir
+## Host and HTTPS behind an inline Haldir
 
 By default your app gets the address in `http.upstream_url` as `Host`. What the visitor asked for is in these headers:
 
@@ -1025,13 +1160,15 @@ By default your app gets the address in `http.upstream_url` as `Host`. What the 
 | `X-Forwarded-Host` | The visitor's host, with the port if it is not the usual one | As the proxy sent it |
 | `X-Forwarded-Proto` | `https` if Haldir ends the TLS connection (also HTTP/3), else missing | As the proxy sent it |
 
-What a visitor writes into these headers himself is dropped. A trusted proxy has to send both, because Haldir does not add what is missing. A load balancer that uses only PROXY v2 cannot send them.
+What a visitor writes into these headers themselves is dropped. A trusted proxy has to send both, because Haldir does not add what is missing. A load balancer that uses only PROXY v2 cannot send them.
 
-nginx, Apache, PHP and WordPress look only at `Host`. Set `preserve_host` if redirects lead to `127.0.0.1:3000`, a login or checkout fails with an `Origin` error, or the app serves several sites under different names. With the Apache config above it also makes the app see the same `Host` through Haldir as directly:
+nginx, Apache, PHP and WordPress look only at `Host`. Set `preserve_host` if redirects lead to `127.0.0.1:3000`, a login or checkout fails with an `Origin` error, or the app serves several sites under different names. With the Apache config above, it also makes the app see the same `Host` through Haldir as directly:
 
-```toml title="haldir.toml"
+```toml title="haldir.toml (pass the visitor's Host to the app)"
 [http]
 preserve_host = true       # the app gets the visitor's Host (default false; hot-reloaded)
 ```
 
-If Haldir ends the TLS connection, the app has to read `X-Forwarded-Proto` to know about HTTPS, for example with `SetEnvIf X-Forwarded-Proto https HTTPS=on` in Apache for PHP. The redirects that a web server makes itself, such as from `/shop` to `/shop/`, still say `http://` and in nginx also name the port of the app. In nginx, `absolute_redirect off;` solves both. With Apache, visitors need a redirect from port 80 to HTTPS.
+If Haldir ends the TLS connection, the app has to read `X-Forwarded-Proto` to know about HTTPS, for example with `SetEnvIf X-Forwarded-Proto https HTTPS=on` in Apache for PHP.
+
+The redirects that a web server makes itself, such as from `/shop` to `/shop/`, still say `http://`, and in nginx they also name the port of the app. In nginx, `absolute_redirect off;` solves both. With Apache, visitors need a redirect from port 80 to HTTPS.

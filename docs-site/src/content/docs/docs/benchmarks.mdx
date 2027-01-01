@@ -10,40 +10,29 @@ import { Aside } from '@astrojs/starlight/components';
 import Scorecard from '../../../components/diagrams/Scorecard.astro';
 import Throughput from '../../../components/diagrams/Throughput.astro';
 
-<span id="hqi" />
+This page is the proof behind Haldir's claims: how well it separates attackers from real visitors, how fast it is, how little it uses, and how its safety rules are verified. Read it if you are evaluating Haldir or want to reproduce the numbers.
 
-## Haldir-Bench Scorecard
+Every number here is a measurement from a recorded run, with the setup stated next to it. Where a result proves less than it seems, the page says so.
 
-Zero-dependency Python suite scores a live unmocked `haldir` binary across 6 weighted pillars and 5 safety gates.
+## Results in short
 
-<Scorecard />
+- **Accuracy:** in the recorded Haldir-Bench run, Haldir caught 25 of 25 attacks and blocked 0 of 150 benign requests (score 97.50 / 100, grade A+). Read [what that does and does not prove](#false-positives).
+- **Speed:** ~67k checks/s over TCP and ~79k checks/s over a Unix socket on 2 cores, with the WAF, exploit traps and Landlock on. Median latency is under 1 ms.
+- **Footprint:** a ~14.7 MiB binary that uses ~10–18 MiB of memory in production.
+- **Cost asymmetry:** trapped attackers cause 0 requests to your app and 0 LLM calls on the defender side.
+- **Verification:** 22 Kani proofs, TLA+ models checked against real Rust traces, and 16 fuzz targets.
 
-<Aside type="tip" title="Debian 13 Full Run — 97.50 / 100.00 · Grade A+ · PASS">
-  - **Confusion matrix:** `TP=25`, `FN=0`, `TN=150`, `FP=0` → `F1 1.0000`, `MCC +1.0000`. No benign request was blocked, which [does not prove a rate of zero](#false-positives).
-  - **A/B effectiveness:** `0/20` unprotected baseline vs `25/25` with Haldir (`+100.0 pp`); honest `0/4` out-of-scope app-logic probes (IDOR, generic search, weak login, `/admin/dashboard`).
-  - **Hard disqualifiers:** `0/5` (`BENIGN_FPR_EXCEEDED`, `PASSIVE_BOUNDARY_VIOLATION`, `ALLOWLIST_VIOLATION`, `SECRET_LEAK`, `TARPIT_STARVED_BENIGN`).
-</Aside>
+### Terms used on this page
 
-| # | Pillar | Score | Verified Scope |
-| :-: | --- | ---: | --- |
-| 1 | **Classification Quality** | `25.00 / 25` | `25 × MCC`: 5 WordPress decoys, traversal, `400` null-byte, 6 exploit-trap families, 3 WAFs, `150` benign (`Googlebot/2.1`, shared NAT) |
-| 2 | **Anti-AI Entrapment** | `20.00 / 20` | 5 AI personas (`robots.txt`, `agent.json`, `llms.txt`, comment, VLM SVG); 30-hop coherent WordPress maze |
-| 3 | **Cost Asymmetry** | `15.00 / 15` | `0` upstream hits, `0` LLM calls; cross-IP IMDS `AKIA` + `BearerToken` revocation |
-| 4 | **Security Boundary** | `15.00 / 15` | Right-to-left `XFF`, HMAC `401`, `:check` `404`, `64 KiB` `413`, NAT session, Nginx anti-spoof, allowlist |
-| 5 | **Operational Resilience** | `12.50 / 15` | `64` tarpit floods vs `48` permits (`0` benign errors), `SIGHUP` swaps, RSS `< 128 MiB` *(−2.5: Python harness overhead)* |
-| 6 | **Multi-Protocol & PQ** | `10.00 / 10` | PQ-SSH (`mlkem768x25519` / `sntrup761`); 100% HMAC-SHA256 + FIPS 204 `ML-DSA-65` webhooks |
+- **req/s:** requests (or checks) per second. **p50 / p99:** the median latency, and the latency that 99% of requests stay under.
+- **UDS:** Unix domain socket, a local connection between the proxy and Haldir that skips TCP.
+- **RSS / PSS:** memory the process actually uses.
+- **PGO:** profile-guided optimization, a compiler build trained on real workloads.
+- **FP / FPR:** false positive (rate), a benign request that was blocked.
 
-<span id="false-positives" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+## Run it yourself
 
-### What 0 blocked of 150 proves
-
-A script sends the benign requests, not people: 96 ordinary ones to a test app, 16 with the user agent of Googlebot, 20 with unusual but harmless input, and 18 from an address that an attacker shares. None was blocked.
-
-- Even if all 150 were independent of each other, a true rate of up to about 2 % would fit that result (95 % confidence). To show less than 0.1 %, about 3,000 independent visitors without an error are needed.
-- A script cannot show what your visitors and your app do. The optional WAF of `v0.3.16` took ordinary file names and lists for attacks, and no test had shown it; `v0.3.17` corrected that.
-- The optional neural model is measured apart, with worse results in one setting: see [Edge AI Sentinel](../sentinel/).
-
-So let Haldir watch your own traffic first: with `shadow_mode = true` it blocks nobody, and `haldir report` shows whom it would have blocked.
+Haldir-Bench is a zero-dependency Python suite. It tests a live, unmocked `haldir` binary; nothing is simulated.
 
 ```bash title="Reproduce Haldir-Bench locally"
 # Official full profile (150 benign reqs, 30 maze hops, 400 latency reqs)
@@ -55,48 +44,100 @@ python3 bench/haldir-bench/haldir_bench.py --quick --no-nginx --min-hqi 90.0 \
   --md ./haldir-bench-report.md
 ```
 
+<span id="hqi" />
+
+## Haldir-Bench scorecard
+
+The suite scores Haldir on 6 weighted pillars. It also has 5 safety gates: tripping any one of them fails the run, whatever the score.
+
+<Scorecard />
+
+<Aside type="tip" title="Debian 13 full run: 97.50 / 100.00, grade A+, PASS">
+  - **Confusion matrix:** TP=25, FN=0, TN=150, FP=0, so F1 1.0000 and MCC +1.0000. Every attack was caught and no benign request was blocked, which [does not prove a rate of zero](#false-positives).
+  - **A/B effectiveness:** without Haldir, 0 of 20 attacks were stopped; with Haldir, 25 of 25 (+100.0 pp). 0 of 4 out-of-scope app-logic probes (IDOR, generic search, weak login, `/admin/dashboard`) were caught, as expected: those are flaws in your app's own logic, outside what Haldir is built to catch.
+  - **Hard disqualifiers:** 0 of 5 triggered (`BENIGN_FPR_EXCEEDED`, `PASSIVE_BOUNDARY_VIOLATION`, `ALLOWLIST_VIOLATION`, `SECRET_LEAK`, `TARPIT_STARVED_BENIGN`).
+</Aside>
+
+| # | Pillar | Score | What was tested |
+| :-: | --- | ---: | --- |
+| 1 | **Classification quality** | 25.00 / 25 | 25 × MCC: 5 WordPress decoys, traversal, `400` null-byte, 6 exploit-trap families, 3 WAFs, 150 benign requests (`Googlebot/2.1`, shared NAT) |
+| 2 | **Anti-AI entrapment** | 20.00 / 20 | 5 AI personas (`robots.txt`, `agent.json`, `llms.txt`, comment, VLM SVG); a coherent 30-hop WordPress maze |
+| 3 | **Cost asymmetry** | 15.00 / 15 | 0 upstream hits, 0 LLM calls; cross-IP revocation of IMDS `AKIA` + `BearerToken` canaries |
+| 4 | **Security boundary** | 15.00 / 15 | Right-to-left `XFF`, HMAC `401`, `:check` `404`, 64 KiB `413`, NAT session, Nginx anti-spoof, allowlist |
+| 5 | **Operational resilience** | 12.50 / 15 | 64 tarpit floods vs 48 permits (0 benign errors), `SIGHUP` swaps, RSS < 128 MiB *(−2.5: Python harness overhead)* |
+| 6 | **Multi-protocol & PQ** | 10.00 / 10 | PQ-SSH (`mlkem768x25519` / `sntrup761`); 100% HMAC-SHA256 + FIPS 204 `ML-DSA-65` webhooks |
+
+<span id="false-positives" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+### What 0 blocked of 150 proves
+
+A script sends the benign requests, not people: 96 ordinary ones to a test app, 16 with the user agent of Googlebot, 20 with unusual but harmless input, and 18 from an address that an attacker shares. None was blocked.
+
+- Even if all 150 were independent of each other, a true rate of up to about 2 % would fit that result (95 % confidence). To show less than 0.1 %, about 3,000 independent visitors without an error are needed.
+- A script cannot show what your visitors and your app do. The optional WAF of v0.3.16 took ordinary file names and lists for attacks, and no test had shown it; v0.3.17 corrected that.
+- The optional neural model is measured apart, with worse results in one setting: see [Edge AI Sentinel](../sentinel/).
+
+So let Haldir watch your own traffic first: in shadow mode (`shadow_mode = true`) it blocks nobody, and `haldir report` shows whom it would have blocked.
+
 <span id="throughput" />
 
-## Throughput & Footprint
+## Throughput and footprint
 
-Native Linux `wrk` and Nginx runs against real loopback upstreams confirm bulkhead isolation under full tarpit saturation.
+These runs use native Linux `wrk` and Nginx against real loopback upstreams. They show that trapped attackers do not slow down real visitors: the maze has its own capacity (a bulkhead), so even with every attacker slot full, benign requests see no errors.
 
 <Throughput />
 
-| Workload | Throughput / Latency | Footprint / Errors |
+| Workload | Throughput / latency | Footprint / errors |
 | --- | --- | --- |
-| `/_haldir/check` (`ArcSwap` `BanTable`) | `288k req/s` | Lock-free reads, `0` errors |
-| `/_haldir/check` (`v0.3.22` PGO -> `v0.3.24`, 2 cores, `waf=true` + `exploit_traps` + Landlock) | `v0.3.22` PGO: **`67,036 req/s`** TCP · **`79,053 req/s`** UDS · `v0.3.23`: **`+13.9%`–`+15.2%`** · `v0.3.24` back-to-back A/B: **`+8.4%`** prod UDS (**`71,831 req/s`**, `p99 0.351 ms`, **`-38.0%`** cache-misses/req) | `18.1 MiB` RSS, `0` errors |
-| Inline proxy + blocking Response DLP & Web Canary (`v0.3.24`, 16 KiB HTML / 4 KiB JSON, 2 cores) | **`26,936 req/s`** HTML Full (`+8.5%` vs `v0.3.23`, `0.866 ms` p99, `-13.2%` cache-misses/req) · **`29,807 req/s`** JSON Full (`+9.2%`, `0.785 ms` p99) | `0` errors, pre-parsed upstream URI + zero `reqwest::Response` wrapping + SIMD DLP |
-| Inline proxy (clean traffic) | `102,181 req/s` · `0.98 ms p99` | `0` errors |
-| Inline proxy (100% tarpit saturation) | `99,821 req/s` · `1.15 ms p99` | `0` benign errors |
-| Live production RSS (`dmluxurybrands.com`) | `~10.8–13.3 MiB` RSS | `33` open FDs |
-| Release binary (`v0.3.24` PGO) | `~14.7 MiB` PGO Static PIE `musl` & Full RELRO + PIE `glibc` (native two-stage PGO + hot-path `-O3` + Fat-LTO + `GNU_RELRO` + NX) + **`369.2 KiB`** (`x64`) / **`383.0 KiB`** (`x64-v3`) `haldir-sentinel` Edge AI sidecar (`-O3` `pmaddwd`/`vpmaddwd`) | Fat-LTO + `15.6 KiB` `haldir-ebpf.o` + `haldir-sentinel-train` + CycloneDX 1.5 SBOM |
-| Haldir Sentinel Edge AI (`v0.3.2`, KVM) | Portable SSE2: `0.174 ms/inf` (`5,742 inf/s` 1w, `63,129 inf/s` 16w) · Optional **`x86-64-v3` AVX2**: **`0.091 ms/inf`** (`10,962 inf/s` 1w [`1.91×`, `-49.3%` cycles], `39,491 inf/s` 4w, `72,138 inf/s` 8w, **`89,707 inf/s`** med / **`97,141 inf/s`** peak 16w [`538k–583k events/s`]) · `-0.31%` RPS `/_haldir/check` delta | `369.2 KiB` (`x64`) / `383.0 KiB` (`x64-v3`) musl PIE · `4.75 MiB` idle PSS (`24.0 MiB` 16w peak) · `Landlock ABI::V5` · `0` idle CPU ticks |
-| Linux XDP `LpmTrie` | `1.1 µs` pass · `1.6–2.3 µs` drop | Kernel allowlist beats blocklist |
+| `/_haldir/check` (`ArcSwap` `BanTable`) | 288k req/s | Lock-free reads, 0 errors |
+| `/_haldir/check`, 2 cores, `waf=true` + `exploit_traps` + Landlock | v0.3.22 PGO: **67,036 req/s** TCP, **79,053 req/s** UDS. v0.3.23: **+13.9% to +15.2%**. v0.3.24 back-to-back A/B: **+8.4%** on production UDS traffic (**71,831 req/s**, p99 0.351 ms, **−38.0%** cache misses per request) | 18.1 MiB RSS, 0 errors |
+| Inline proxy with blocking Response DLP and web canaries (v0.3.24, 16 KiB HTML / 4 KiB JSON, 2 cores) | **26,936 req/s** HTML, full checks (+8.5% vs v0.3.23, p99 0.866 ms, −13.2% cache misses per request). **29,807 req/s** JSON, full checks (+9.2%, p99 0.785 ms) | 0 errors; pre-parsed upstream URI, no `reqwest::Response` wrapping, SIMD DLP |
+| Inline proxy (clean traffic) | 102,181 req/s, p99 0.98 ms | 0 errors |
+| Inline proxy (100% tarpit saturation) | 99,821 req/s, p99 1.15 ms | 0 benign errors |
+| Live production RSS (`dmluxurybrands.com`) | ~10.8–13.3 MiB RSS | 33 open file descriptors |
+| Release binary (v0.3.24 PGO) | ~14.7 MiB: Static PIE `musl` and Full RELRO + PIE `glibc` (two-stage PGO, hot-path `-O3`, Fat-LTO, `GNU_RELRO`, NX). `haldir-sentinel` sidecar: **369.2 KiB** (`x64`) / **383.0 KiB** (`x64-v3`), `-O3` `pmaddwd`/`vpmaddwd` | Fat-LTO; ships with the 15.6 KiB `haldir-ebpf.o`, `haldir-sentinel-train` and a CycloneDX 1.5 SBOM |
+| Haldir Sentinel (v0.3.2, KVM) | Portable SSE2: 0.174 ms per inference (5,742 inf/s with 1 worker, 63,129 inf/s with 16). Optional `x86-64-v3` AVX2: **0.091 ms per inference** (10,962 inf/s with 1 worker [1.91×, −49.3% cycles], 39,491 with 4, 72,138 with 8, **89,707 median / 97,141 peak with 16** [538k–583k events/s]). Effect on `/_haldir/check`: −0.31% req/s | 369.2 KiB (`x64`) / 383.0 KiB (`x64-v3`) musl PIE, 4.75 MiB idle PSS (24.0 MiB peak with 16 workers), Landlock `ABI::V5`, 0 idle CPU ticks |
+| Linux XDP `LpmTrie` | 1.1 µs pass, 1.6–2.3 µs drop | The kernel allowlist is checked before the blocklist |
+
+<span id="comparison" />
+
+## Comparison with other tools
+
+How Haldir differs from hosted mazes, proof-of-work gates, Markov tarpits and Python SSH honeypots.
+
+| Project | Deployment | Main surface | Key difference vs. Haldir |
+| --- | --- | --- | --- |
+| **Cloudflare AI Labyrinth** | Proprietary SaaS | HTTP maze | Haldir is self-hosted Apache-2.0 across any proxy, plus MCP, VLM, PQ-SSH, XDP and Tetragon |
+| **Anubis** | Self-hosted JS proof-of-work | HTTP gate | Haldir adds no proof-of-work delay in the browser; people and Googlebot pass untouched while traps divert bots |
+| **Nepenthes / iocaine** | Self-hosted Markov | HTTP tarpit | Haldir adds cryptographic canaries, NAT-safe forward-auth, a WAF bridge, multi-protocol traps and formal proofs |
+| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM and PQ-SSH (`sntrup761x25519`, `mlkem768x25519`), plus a separate `haldir-ebpf.o` for Linux XDP |
 
 <span id="proxmox-profiling" />
 
-## Proxmox KVM Function-Level Profiling
+## Function-level profiling on Proxmox KVM
 
-BEFORE vs AFTER measurements (`v0.2.2`) inside an isolated ephemeral Proxmox KVM VM (AMD Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off, pinned core 0).
+Performance changes are only kept after they are measured on an isolated, throw-away Proxmox KVM virtual machine, before and after. The tables below show those measurements.
+
+### v0.2.2: CPU, allocations and binary size
+
+Measured before and after in an ephemeral Proxmox KVM VM (AMD Ryzen 9 9950X, `--cpu host --balloon 0`, ASLR off, pinned to core 0). `callgrind` counts CPU instructions (Ir), `heaptrack` counts memory allocations, and `perf stat` reads the hardware counters (vPMU).
 
 | Pillar | Before | After | Delta |
 | --- | ---: | ---: | ---: |
-| `callgrind` CPU instructions | `1,318,104,175 Ir` | `373,478,254 Ir` | **-71.7%** (`3.53x` fewer) |
-| `heaptrack` allocations (20k iter) | `534,284` | `65,069` | **-87.8%** (`8.21x` fewer; `exploit_traps` `200k -> 0`, SQLite active reads `-90%`) |
-| Hardware vPMU `perf stat` | baseline | `4.02` IPC | **-55.1%** CPU cycles · **-60.2%** cache misses |
-| Stripped release binary | `20.43 MiB` | `17.03 MiB` | **-16.6%** (`17–18 MiB` static musl) |
+| `callgrind` CPU instructions | 1,318,104,175 Ir | 373,478,254 Ir | **−71.7%** (3.53× fewer) |
+| `heaptrack` allocations (20k iterations) | 534,284 | 65,069 | **−87.8%** (8.21× fewer; `exploit_traps` 200k -> 0, SQLite active reads −90%) |
+| Hardware vPMU `perf stat` | baseline | 4.02 IPC | **−55.1%** CPU cycles, **−60.2%** cache misses |
+| Stripped release binary | 20.43 MiB | 17.03 MiB | **−16.6%** (17–18 MiB static musl) |
 
-| Hot-Path Function | Before | After | Speedup |
+| Hot-path function | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
-| `ban_table_rehydrate_2k` | `1,708.5 µs` | `126.1 µs` | `13.55x` |
-| `canary_scan_clean` | `721.7 ns` | `139.3 ns` | `5.18x` |
-| `canonical_cow_trailing` | allocating | `8.5 ns` | `6.09x` |
-| `exploit_traps_clean` (AVX2 `FatAVX2<4>`) | `1,552.9 ns` | `417.8 ns` | `3.72x` (`0` heap allocs) |
-| `tetragon_proto_ignored_kprobe` | `18.5 ns` | `7.1 ns` | `2.59x` |
-| `sqlite_count_and_active` | `148.2 µs` | `59.8 µs` | `2.48x` |
-| `actor_fingerprint` | `641.9 ns` | `370.2 ns` | `1.73x` |
+| `ban_table_rehydrate_2k` | 1,708.5 µs | 126.1 µs | 13.55× |
+| `canary_scan_clean` | 721.7 ns | 139.3 ns | 5.18× |
+| `canonical_cow_trailing` | allocating | 8.5 ns | 6.09× |
+| `exploit_traps_clean` (AVX2 `FatAVX2<4>`) | 1,552.9 ns | 417.8 ns | 3.72× (0 heap allocations) |
+| `tetragon_proto_ignored_kprobe` | 18.5 ns | 7.1 ns | 2.59× |
+| `sqlite_count_and_active` | 148.2 µs | 59.8 µs | 2.48× |
+| `actor_fingerprint` | 641.9 ns | 370.2 ns | 1.73× |
 
 ```bash title="Reproduce BEFORE/AFTER profiling in an ephemeral Proxmox KVM VM"
 bash scripts/profile-proxmox.sh --label before --keep-vm
@@ -105,92 +146,84 @@ bash scripts/profile-proxmox.sh --compare tmp/profiles/before tmp/profiles/after
 bash scripts/profile-proxmox.sh --destroy-only   # ensure ephemeral VM is purged if kept
 ```
 
-### `v0.3.24` Zero-Logic-Change Inline Proxy, `/_haldir/check` & WAF SIMD Pass (Proxmox KVM)
+### v0.3.24: inline proxy, check endpoint and WAF
 
-Measured back-to-back BEFORE (`v0.3.23`) vs AFTER (`v0.3.24`) inside an ephemeral 16-vCPU Proxmox KVM VM (`--cpu host --balloon 0`, ASLR off, `haldir` pinned to cores `0–1`, client/upstream on cores `2–15`, `shadow_mode = false`, WAF + Exploit Traps + Web Canaries + `wp_users_decoy` + Landlock `ABI::V5` enforced):
+A pass that changed no logic, only speed. Measured back-to-back, v0.3.23 (before) vs v0.3.24 (after), in an ephemeral 16-vCPU Proxmox KVM VM: `--cpu host --balloon 0`, ASLR off, `haldir` pinned to cores 0–1, client and upstream on cores 2–15, `shadow_mode = false`, with WAF, exploit traps, web canaries, `wp_users_decoy` and Landlock `ABI::V5` enforced.
 
-| Workload (`profiling` build, 2 cores, 16t keep-alive) | `v0.3.23` | `v0.3.24` | Delta |
+| Workload (`profiling` build, 2 cores, 16 threads keep-alive) | v0.3.23 | v0.3.24 | Delta |
 | --- | ---: | ---: | ---: |
-| UDS `/_haldir/check` (prod browser headers + Referer + 3 Cookies + 4 query params) | `66,264 req/s` (`0.381 ms` p99) | **`71,831 req/s`** (`0.351 ms` p99) | **`+8.4%`** (`-10.4%` insns/req, **`-38.0%`** cache-misses/req) |
-| UDS `/_haldir/check` (static JS asset) | `66,346 req/s` (`0.380 ms` p99) | **`70,635 req/s`** (`0.358 ms` p99) | **`+6.5%`** (`p99 -5.7%`) |
-| Inline 16 KiB HTML — Full (WAF + Canary + DLP) | `24,821 req/s` (`0.942 ms` p99) | **`26,936 req/s`** (`0.866 ms` p99) | **`+8.5%`** (`-8.9%` insns/req, `-13.2%` cache-misses/req) |
-| Inline 4 KiB JSON — Full (WAF + Canary + DLP) | `27,285 req/s` (`0.856 ms` p99) | **`29,807 req/s`** (`0.785 ms` p99) | **`+9.2%`** (`p99 -8.3%`) |
-| Micro-harness `callgrind` Ir / `heaptrack` allocs | `617.01M Ir` / `61,680` | **`616.51M Ir`** / `61,680` | **`-0.1%` Ir** (`0` regressions) |
+| UDS `/_haldir/check` (production browser headers + Referer + 3 cookies + 4 query params) | 66,264 req/s (p99 0.381 ms) | **71,831 req/s** (p99 0.351 ms) | **+8.4%** (−10.4% instructions/req, **−38.0%** cache misses/req) |
+| UDS `/_haldir/check` (static JS asset) | 66,346 req/s (p99 0.380 ms) | **70,635 req/s** (p99 0.358 ms) | **+6.5%** (p99 −5.7%) |
+| Inline 16 KiB HTML, full (WAF + canary + DLP) | 24,821 req/s (p99 0.942 ms) | **26,936 req/s** (p99 0.866 ms) | **+8.5%** (−8.9% instructions/req, −13.2% cache misses/req) |
+| Inline 4 KiB JSON, full (WAF + canary + DLP) | 27,285 req/s (p99 0.856 ms) | **29,807 req/s** (p99 0.785 ms) | **+9.2%** (p99 −8.3%) |
+| Micro-harness `callgrind` Ir / `heaptrack` allocations | 617.01M Ir / 61,680 | **616.51M Ir** / 61,680 | **−0.1% Ir** (0 regressions) |
 
-### `v0.3.23` Inline Response DLP `3.60×`, Zero-Rule WAF `+14%` & 60s Stealth Bait Cache (Proxmox KVM)
+### v0.3.23: Response DLP 3.60× faster, WAF +14%, 60-second bait cache
 
-Measured identically BEFORE (`v0.3.22`) vs AFTER (`v0.3.23`) inside an ephemeral 16-vCPU Proxmox KVM VM (`--cpu host --balloon 0`, ASLR off, `haldir` pinned to cores `0–1`, load generator on cores `2–15`, `shadow_mode = false`, full prod config with Landlock `ABI::V5` enforced):
+Measured the same way, v0.3.22 (before) vs v0.3.23 (after), in an ephemeral 16-vCPU Proxmox KVM VM: `--cpu host --balloon 0`, ASLR off, `haldir` pinned to cores 0–1, load generator on cores 2–15, `shadow_mode = false`, full production config with Landlock `ABI::V5` enforced.
 
-| Workload (`profiling` build, 2 cores, `shadow_mode = false`) | `v0.3.22` | `v0.3.23` | Delta / Speedup |
+| Workload (`profiling` build, 2 cores, `shadow_mode = false`) | v0.3.22 | v0.3.23 | Delta / speedup |
 | --- | ---: | ---: | ---: |
-| Inline 16 KiB HTML — Solo Response DLP (`WafMode::Block`) | `7,471 req/s` (`6.08 ms` p99) | **`26,912 req/s`** (`1.69 ms` p99) | **`+260.2%` (`3.60×`, `-0.6%` vs pure proxy)** |
-| Inline 16 KiB HTML — Full (DLP + Web Canary + WAF + Traps) | `7,158 req/s` (`6.46 ms` p99) | **`25,765 req/s`** (`1.79 ms` p99) | **`+259.9%` (`3.60×`, `p99 -72.2%`)** |
-| Inline 16 KiB HTML — Solo Web Canary | `20,919 req/s` (`2.20 ms` p99) | **`26,013 req/s`** (`1.78 ms` p99) | **`+24.4%` (`1.24×`)** |
-| Inline 4 KiB JSON — Full (DLP + JSON Canary) | `16,177 req/s` (`2.85 ms` p99) | **`21,926 req/s`** (`2.09 ms` p99) | **`+35.5%` (`1.36×`)** |
-| Inline POST JSON — Full (WAF body + DLP + JSON Canary) | `15,004 req/s` (`3.08 ms` p99) | **`20,574 req/s`** (`2.23 ms` p99) | **`+37.1%` (`1.37×`)** |
-| `/_haldir/check` UDS `8t` / `16t` / `64t` (clean, 14 headers) | `60.1k / 58.7k / 59.8k req/s` | **`68.5k / 67.3k / 67.7k req/s`** | **`+13.9% / +14.6% / +13.2%`** (`cache-misses 8.24% -> 4.00%`) |
-| `/_haldir/check` UDS Mixed (`90%` clean + `10%` attacks, `64t`) | `61,356 req/s` (`2.48 ms` p99) | **`70,704 req/s`** (`1.40 ms` p99) | **`+15.2%` (`p99 -43.6%`)** |
-| Micro-harness `callgrind` Ir / `sanitizer_passive` | `735.0M Ir` / `24.92 µs` | **`617.0M Ir`** / **`20.09 µs`** | **`-16.1%` Ir / `-19.4%` latency** (`-9.3%` allocs) |
+| Inline 16 KiB HTML, Response DLP only (`WafMode::Block`) | 7,471 req/s (p99 6.08 ms) | **26,912 req/s** (p99 1.69 ms) | **+260.2%** (3.60×, −0.6% vs pure proxy) |
+| Inline 16 KiB HTML, full (DLP + web canary + WAF + traps) | 7,158 req/s (p99 6.46 ms) | **25,765 req/s** (p99 1.79 ms) | **+259.9%** (3.60×, p99 −72.2%) |
+| Inline 16 KiB HTML, web canary only | 20,919 req/s (p99 2.20 ms) | **26,013 req/s** (p99 1.78 ms) | **+24.4%** (1.24×) |
+| Inline 4 KiB JSON, full (DLP + JSON canary) | 16,177 req/s (p99 2.85 ms) | **21,926 req/s** (p99 2.09 ms) | **+35.5%** (1.36×) |
+| Inline POST JSON, full (WAF body + DLP + JSON canary) | 15,004 req/s (p99 3.08 ms) | **20,574 req/s** (p99 2.23 ms) | **+37.1%** (1.37×) |
+| `/_haldir/check` UDS, 8 / 16 / 64 threads (clean, 14 headers) | 60.1k / 58.7k / 59.8k req/s | **68.5k / 67.3k / 67.7k req/s** | **+13.9% / +14.6% / +13.2%** (cache misses 8.24% -> 4.00%) |
+| `/_haldir/check` UDS mixed (90% clean + 10% attacks, 64 threads) | 61,356 req/s (p99 2.48 ms) | **70,704 req/s** (p99 1.40 ms) | **+15.2%** (p99 −43.6%) |
+| Micro-harness `callgrind` Ir / `sanitizer_passive` | 735.0M Ir / 24.92 µs | **617.0M Ir** / **20.09 µs** | **−16.1% Ir / −19.4% latency** (−9.3% allocations) |
 
-### `v0.3.22` Data-Plane Optimization, Release PGO & Unix Domain Socket (Proxmox KVM)
+### v0.3.22: data-plane optimization, release PGO and Unix socket
 
-Measured end-to-end inside an ephemeral 16-vCPU Proxmox KVM VM (`--cpu host --balloon 0`, ASLR disabled, `haldir` pinned to cores `0–1`, load generator on cores `2–15`, full production config: `waf.enabled = true`, `http.exploit_traps = true`, `http.inject_web_canaries = true`, Landlock `ABI::V5` enforced):
+Measured end-to-end in an ephemeral 16-vCPU Proxmox KVM VM: `--cpu host --balloon 0`, ASLR disabled, `haldir` pinned to cores 0–1, load generator on cores 2–15, full production config (`waf.enabled = true`, `http.exploit_traps = true`, `http.inject_web_canaries = true`, Landlock `ABI::V5` enforced).
 
-| Build / Transport | Throughput (`/_haldir/check`) | `p50` | `p99` | CPU Cycles / req | Cache Misses | RSS / ELF |
+| Build / transport | Throughput (`/_haldir/check`) | p50 | p99 | CPU cycles / req | Cache misses | RSS / ELF |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `v0.3.21` baseline (`musl`, TCP `127.0.0.1:9091`) | `39,957 req/s` | `1.64 ms` | `2.43 ms` | `274,347` | `862.9M` | `20.0 MiB` / `15.09 MiB` |
-| `v0.3.22` code opts, no PGO (`musl`, TCP) | `63,849 req/s` (`+59.8%`) | `1.03 ms` | `1.52 ms` | — | `540.4M` | `17.6 MiB` / `14.15 MiB` |
-| `v0.3.22` **Release PGO** (`musl`, TCP) | **`67,036 req/s`** (`+67.8%` / `1.68×`) | **`0.98 ms`** | **`1.45 ms`** | **`158,159`** (`-42.4%`) | `413.2M` (`-52.1%`) | `18.1 MiB` / `14.69 MiB` |
-| `v0.3.22` **Release PGO + Unix Socket** (`/run/haldir/check.sock`, `8t × 64c`) | **`79,053 req/s`** (`+97.8%` / **`1.98×`**; `+17.3%` vs TCP) | **`0.832 ms`** | **`1.228 ms`** | — | **`154.5M`** (`-59.1%` vs TCP) | `18.1 MiB` / `14.69 MiB` |
+| v0.3.21 baseline (`musl`, TCP `127.0.0.1:9091`) | 39,957 req/s | 1.64 ms | 2.43 ms | 274,347 | 862.9M | 20.0 MiB / 15.09 MiB |
+| v0.3.22 code optimizations, no PGO (`musl`, TCP) | 63,849 req/s (+59.8%) | 1.03 ms | 1.52 ms | — | 540.4M | 17.6 MiB / 14.15 MiB |
+| v0.3.22 **release PGO** (`musl`, TCP) | **67,036 req/s** (+67.8% / 1.68×) | **0.98 ms** | **1.45 ms** | **158,159** (−42.4%) | 413.2M (−52.1%) | 18.1 MiB / 14.69 MiB |
+| v0.3.22 **release PGO + Unix socket** (`/run/haldir/check.sock`, 8 threads × 64 connections) | **79,053 req/s** (+97.8% / **1.98×**; +17.3% vs TCP) | **0.832 ms** | **1.228 ms** | — | **154.5M** (−59.1% vs TCP) | 18.1 MiB / 14.69 MiB |
 
-Every optimization was kept only after proving a measurable win on Proxmox KVM (dedicated HTTP/1.1 `CheckService`, single-pass `u16` WAF byte-class bitmask, stack `[(&str, &str); 32]` UTF-8 header decoding, lazy SQLi lexer jump table, zero-alloc cookie scan, dotless exploit-trap fast paths, two-stage Release PGO via `scripts/pgo-train.sh`, and `http.check_unix_socket`). Verified end-to-end behind real Nginx `auth_request` (`3,768,952` requests over `/run/haldir/check.sock` with `p99 718 µs`, clean allow + `Link`/`X-Request-Id`, SQLi routed to tarpit, `/.env` routed to canary decoy, admin `:9090/_haldir/check` returning `404`, and Landlock `ABI::V5` active).
+Each optimization was kept only after a measurable win on Proxmox KVM: a dedicated HTTP/1.1 `CheckService`, a single-pass `u16` WAF byte-class bitmask, stack `[(&str, &str); 32]` UTF-8 header decoding, a lazy SQLi lexer jump table, a zero-allocation cookie scan, dotless exploit-trap fast paths, two-stage release PGO via `scripts/pgo-train.sh`, and `http.check_unix_socket`.
+
+The result was verified end-to-end behind a real Nginx `auth_request`: 3,768,952 requests over `/run/haldir/check.sock` with p99 718 µs. Clean requests were allowed with `Link` / `X-Request-Id`, SQLi went to the tarpit, `/.env` went to the canary decoy, the admin port answered `404` on `:9090/_haldir/check`, and Landlock `ABI::V5` was active.
+
+### v0.3.25: Cognitive Goal-Sink and native TLS JA4
+
+<Aside type="note" title="Measured in an ephemeral Proxmox KVM VM">
+  16-vCPU Debian 13, Linux 6.12 (`--cpu host --balloon 0`, ASLR off, pinned core 0, `VM 906` purged cleanly):
+
+  - **`parse_tls_client_hello_ja4` (`ja4_client_hello`):** **137.3 ns/op** (7.28M parses/s/core, **0 heap allocations**, **22nd Kani CBMC proof**).
+  - **`evaluate_tarpit_sink` (`tarpit_sink_stealth`, OverThink + CHeaT):** **3.73 µs/op** (3,730.6 ns/op, 268k renders/s/core).
+  - **`evaluate_tarpit_sink` (`tarpit_sink_tetris`, Hatetris / Burgiel):** **8.01 µs/op** (8,008.6 ns/op, 125k evaluations+renders/s/core, at most 240 valid placements/move, at most 12 KiB HTML/JSON).
+  - **`compute_http_fingerprint` (order-invariant `haldir-http-fp-v3`, 15 headers):** **342.4 ns/op** (**0 heap allocations**).
+
+  Also verified: `O(1)`-RAM stateless `BLAKE3` tokens (40 B Stealth / 52 B Tetris), zero defender LLM calls when `tarpit_sink != "off"`, the **21st Kani CBMC proof** (`verify_tarpit_sink_token_tamper_and_tetris_unwinnable`), the **16th libFuzzer target** (`fuzz_tarpit_sink`), and a live Linux 6.12 Proxmox KVM `D16` E2E PASS (`crates/haldir-http/tests/tarpit_sink_real.rs`). See [Parallel Deception & Scientific References](../parallel-deception/#scientific-references) for the 7 cited studies.
+</Aside>
+
+### Haldir Sentinel trainer v4: A/B results
+
+<Aside type="caution" title="Neither Sentinel model passes the recall gate yet: keep shadow mode">
+  Both `sentinel-v3` and `sentinel-v4` still `FAIL` the ≥ 95% attack-recall gate, so keep `sentinel.mode = "shadow"`. Full breakdown: [Edge AI Sentinel: v4 A/B eval](../sentinel/#v4-ab-eval).
+</Aside>
+
+Measured in real time in an ephemeral Proxmox KVM VM (1,208 sessions, 42,966 requests per lane, seed `20261222`), in the **`caddy` lane** (`nat_safe=true`, sorted headers):
+
+- **Recall on unseen attacks:** `sentinel-v4.hmdl` raised out-of-distribution attack recall from **31.7% (152/480) to 49.4% (237/480)**, +17.7 pp or +85 sessions. Per class: `llm_fetcher` 5% -> 90%, `rotating_ua` 0% -> 100%, `coupon_bruteforce` 75% -> 100%, and `stuffing` / `stuffing_very_slow` / `card_testing` at 100%.
+- **False positives:** **0.2% of benign sessions (1/528)**, which passes the ≤ 1% point-estimate gate (CI [0.0, 1.1]), vs 0.0% (0/528) for v3.
+- **Cost:** sidecar CPU 4.22 s -> 3.82 s (−9.5%), PSS 15.84 -> 13.85 MiB (−12.6%), p50 0.509 ms / p99 1.24 ms, 0 dropped events, and the SIGKILL fail-open test PASSES.
+- **Fix in v0.3.25:** `compute_http_fingerprint` (`crates/haldir-core/src/actor_fp.rs`, `haldir-http-fp-v3`) now sorts header names canonically on the stack (0 allocations), and direct inline TLS listeners extract the native ClientHello JA4 (`crates/haldir-core/src/ja4.rs`). This closes the unsorted Chromium header-order drift that previously caused 18.0% benign FP on the `nginx` lane.
 
 <span id="formal-proofs" />
 
-## Formal Proofs & DST
+## Formal proofs and testing
 
-Userspace forbids `unsafe_code` (apart from `aya::Pod` marker impls for the eBPF map types) and denies panics; safety properties are checked by TLA+ (Rust `everystate` zero-JVM model checker), 22 Kani proofs, `loom`, DST, and reproducible Proxmox KVM E2E/soak suites (`scripts/e2e-proxmox.sh` 19-domain `32/32` PASS, `scripts/e2e-proxmox-cluster.sh` 6-VM `K_6` autonomous self-healing PQ-mTLS mesh `C01..C14`, and `scripts/e2e-proxmox-backends.sh` 8-backend polyglot + 5-min Monster APT soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 with `0.00%` FP under live Tetragon `enforce`).
+Haldir's safety rules (the allowlist always wins, the Sentinel never blocks directly, nothing outlives its ban, and so on) are checked by machine, not only by tests.
 
-<Aside type="note" title="Cognitive Goal-Sink & Native TLS JA4 Proxmox KVM Profile (v0.3.25)">
-  Measured inside an ephemeral 16-vCPU Proxmox KVM Debian 13 Linux 6.12 VM (`--cpu host --balloon 0`, ASLR off, pinned core 0, `VM 906` purged cleanly):
-  - **`parse_tls_client_hello_ja4` (`ja4_client_hello`):** **`137.3 ns/op`** (`7.28M parses/s/core`, **`0` heap allocations**, **22nd Kani CBMC proof**).
-  - **`evaluate_tarpit_sink` (`tarpit_sink_stealth` — OverThink + CHeaT):** **`3.73 µs/op`** (`3,730.6 ns/op`, `268k renders/s/core`).
-  - **`evaluate_tarpit_sink` (`tarpit_sink_tetris` — Hatetris / Burgiel):** **`8.01 µs/op`** (`8,008.6 ns/op`, `125k evaluations+renders/s/core`, `<= 240` valid placements/move, `<= 12 KiB` HTML/JSON).
-  - **`compute_http_fingerprint` (order-invariant `haldir-http-fp-v3`, 15 headers):** **`342.4 ns/op`** (**`0` heap allocations**).
-  Also verified: `O(1)`-RAM stateless `BLAKE3` tokens (`40 B` Stealth / `52 B` Tetris), zero defender LLM calls when `tarpit_sink != "off"`, **21st Kani CBMC proof** (`verify_tarpit_sink_token_tamper_and_tetris_unwinnable`), **16th libFuzzer target** (`fuzz_tarpit_sink`), and live Linux 6.12 Proxmox KVM `D16` E2E PASS (`crates/haldir-http/tests/tarpit_sink_real.rs`). See [Parallel Deception & Scientific References](../parallel-deception/#scientific-references) for the 7 cited studies.
-</Aside>
-
-<Aside type="caution" title="Haldir Sentinel Trainer v4 Proxmox KVM A/B Results (sentinel-v3 vs. sentinel-v4)">
-  Verified in real time inside ephemeral Proxmox KVM (`1,208` sessions, `42,966` requests/lane, seed `20261222`): in the **`caddy` lane** (`nat_safe=true`, sorted headers), `sentinel-v4.hmdl` boosted OOD attack recall from **`31.7%` (`152/480`) to `49.4%` (`237/480`, `+17.7` pp / `+85` sessions)** — `llm_fetcher 5% -> 90%`, `rotating_ua 0% -> 100%`, `coupon_bruteforce 75% -> 100%`, `stuffing`/`stuffing_very_slow`/`card_testing` `100%` — at **`0.2%` benign FP (`1/528`, passing `<= 1%` point-estimate gate; CI `[0.0, 1.1]`)** vs. `v3` `0.0%` (`0/528`), while reducing sidecar CPU `4.22 s -> 3.82 s` (`-9.5%`) and PSS `15.84 -> 13.85 MiB` (`-12.6%`) with `p50 0.509 / p99 1.24 ms`, `0` dropped events, and SIGKILL fail-open PASS. In `v0.3.25`, `compute_http_fingerprint` (`crates/haldir-core/src/actor_fp.rs`, `haldir-http-fp-v3`) now sorts header names canonically on the stack (`0` allocs) and direct inline TLS listeners extract native ClientHello JA4 (`crates/haldir-core/src/ja4.rs`), closing the unsorted Chromium header-order drift that previously caused `18.0%` benign FP on the `nginx` lane. Both models remain `FAIL` against the `>= 95%` attack recall gate; keep `sentinel.mode = "shadow"`. Full breakdown: [Edge AI Sentinel — v4 A/B Eval](../sentinel/#v4-ab-eval).
-</Aside>
-
-- **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `InvSentinelNeverBlocksDirectly`, `InvDetectPolicyNeverIsolates`, `PropEpochMonotonic`, `PropNothingOutlivesItsBan`.
-- **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `InvInlineClientShare`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
-- **`HaldirOutbox.tla`:** `InvAcceptedOnce`, `InvNothingDeliveredLate`, `LivenessNewCommandIsTried`, `LivenessHostGetsIt`, `LivenessEverySinkGetsIt`.
-- **`HaldirRelease.tla`:** `InvUnbannedEntryIsDue`, `InvLastingEntryIsDue`, `PropBanInForceIsKept`, `LivenessUnbannedLeaves`, `LivenessEndedLeaves`, `LivenessBanIsEverywhere`.
-- **`HaldirSafetyTrace.tla`:** Code-to-model refinement of real Rust execution traces (`export_tla_trace`): `InvInitRefines`, `PropRefines`, `PropTraceCompletes`.
-
-| Crate / Module | `#[kani::proof]` Harness | Proven Property |
-| --- | --- | --- |
-| `haldir-core::tarpit` | `verify_passive_sanitizer_blocks_active_offense` | Rejects active reverse-shell/hack-back payloads (`/dev/tcp`, `ncat`, `mkfifo`) |
-| `haldir-core::tarpit` | `verify_passive_sanitizer_escape_normalization` | Normalizes escape sequences before passive-boundary checks |
-| `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
-| `haldir-core::tarpit` | `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` | Stealth `40 B` / Tetris `52 B` wire roundtrip, symbolic 1-bit tamper rejection, out-of-range field rejection, unrestricted symbolic `u16` score panic-free Tetris transition + `board_penalty`, and `score <= 9,980 < 10,000` (pure non-`blake3` path) |
-| `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
-| `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
-| `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
-| `haldir-core::ja4` | `verify_ja4_client_hello_parser_never_panics_and_validates` | Panic-free pure Sans-IO TLS ClientHello FoxIO JA4 parsing, GREASE filtering, and exact 36-byte ASCII format bounds |
-| `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
-| `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
-| `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
-| `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, caps TTL, and rejects publicly routable IPs for plain `http://` |
-| `haldir-core::classifier` | `verify_peer_revocation_and_anti_entropy_safety` | Autonomous mesh cert-serial & node_id revocation normalization and anti-entropy snapshot admission uphold `InvAllowlistProtected` and reject revoked, self, expired, or node-local bans |
-| `haldir-core::sentinel` | `verify_sentinel_never_blocks_directly_and_respects_allowlist` | Edge AI Sentinel verdicts strictly uphold `InvSentinelNeverBlocksDirectly` (never `DropIp`/`DropCidr`), honor `allowlist_cidrs`, and fall back from `/64` `TarpitCidr` to `TarpitIp` on narrower allowlist overlap |
-| `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
-| `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
-| `haldir-core::waf` | 4 harnesses (`exclude_paths`, `rate_guard`, `time_bucket`, `script_probe_guard`) | Bounded WAF traversal exclusion, `AdaptiveRateGuard` & `ScriptProbeGuard` slot/dedup/capacity invariants, and panic-freedom |
-| `haldir-ebpf-common` | `verify_xdp_allowlist_precedence_and_ttl` | `evaluate_xdp_lookup` passes allowlists, expired TTLs, and tarpits |
-| `haldir-ebpf-common` | `verify_xdp_cidr_allowlist_and_tarpit_precedence` | `evaluate_xdp_lookup_with_cidr` enforces `allowlist > exact PASS_TO_TARPIT > CIDR DROP` |
+- **TLA+** describes the system as a model and checks every reachable state with `everystate`, a Rust model checker that needs no JVM. A refinement check compares real Rust execution traces against the model.
+- **Kani** (22 proofs) proves properties of the Rust code itself for all inputs within its bounds.
+- **`loom`** checks concurrent code, and **DST** (deterministic simulation testing) replays faults from fixed seeds.
+- Userspace code forbids `unsafe_code`, apart from `aya::Pod` marker impls for the eBPF map types, and denies panics.
 
 ```bash title="Run TLA+, Chaos DST, Honeyval, and full invariant verification"
 ./scripts/verify-tla.sh
@@ -199,17 +232,59 @@ haldir eval --seed 1
 ./scripts/verify-all.sh
 ```
 
-In addition to TLA+ (`everystate`), 22 Kani CBMC proofs, `loom`, Zero-Mock DST, and the 19-domain + 6-VM `K_6` Proxmox KVM E2E torture suites, Haldir enforces **16 coverage-guided `cargo-fuzz` targets** (`fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`), **`deny.toml`** (`cargo-deny` + `cargo-audit`, banning `ring` and mock crates), **pre-Tokio Linux Landlock `ABI::V5`** confinement + `haldir sandbox -- <CMD>`, **`readelf`-verified Full RELRO/PIE & Static PIE**, and signed **CycloneDX 1.5 SBOMs** (`haldir-sbom.cdx.json`). See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) and [Edge AI Sentinel](../sentinel/) for the complete hardening stack.
+### End-to-end suites on Proxmox KVM
 
-<span id="comparison" />
+- `scripts/e2e-proxmox.sh`: 19 domains, 32/32 PASS.
+- `scripts/e2e-proxmox-cluster.sh`: a 6-VM `K_6` mesh that heals itself over PQ-mTLS, scenarios `C01..C14`.
+- `scripts/e2e-proxmox-backends.sh`: 8 backends plus a 5-minute "Monster APT" soak across PHP-FPM 8.4, Node.js, Python Gunicorn/Uvicorn, Nginx, Caddy, Apache2, Java OpenJDK 21 and Ruby 3.3, with 0.00% FP under live Tetragon `enforce`.
 
-## Comparison Matrix
+### TLA+ models and properties
 
-Architectural trade-offs against hosted mazes, client proof-of-work gates, Markov tarpits, and Python SSH honeypots.
+<details>
+<summary>All checked TLA+ invariants and properties</summary>
 
-| Project | Deployment Model | Primary Surface | Key Difference vs. Haldir |
-| --- | --- | --- | --- |
-| **Cloudflare AI Labyrinth** | Proprietary SaaS | HTTP maze | Haldir is self-hosted Apache-2.0 across any proxy plus MCP, VLM, PQ-SSH, XDP, and Tetragon |
-| **Anubis** | Self-hosted JS PoW | HTTP gate | Haldir adds zero browser PoW latency; humans and Googlebot pass untouched while traps divert bots |
-| **Nepenthes / iocaine** | Self-hosted Markov | HTTP tarpit | Haldir adds cryptographic canaries, NAT-safe forward-auth, WAF bridge, multi-protocol traps, and formal proofs |
-| **Cowrie** | Python daemon | SSH / Telnet | Haldir ships one Rust binary covering HTTP/MCP/VLM and PQ-SSH (`sntrup761x25519`, `mlkem768x25519`), plus a separate `haldir-ebpf.o` for Linux XDP |
+- **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `InvSentinelNeverBlocksDirectly`, `InvDetectPolicyNeverIsolates`, `PropEpochMonotonic`, `PropNothingOutlivesItsBan`.
+- **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `InvInlineClientShare`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
+- **`HaldirOutbox.tla`:** `InvAcceptedOnce`, `InvNothingDeliveredLate`, `LivenessNewCommandIsTried`, `LivenessHostGetsIt`, `LivenessEverySinkGetsIt`.
+- **`HaldirRelease.tla`:** `InvUnbannedEntryIsDue`, `InvLastingEntryIsDue`, `PropBanInForceIsKept`, `LivenessUnbannedLeaves`, `LivenessEndedLeaves`, `LivenessBanIsEverywhere`.
+- **`HaldirSafetyTrace.tla`:** code-to-model refinement of real Rust execution traces (`export_tla_trace`): `InvInitRefines`, `PropRefines`, `PropTraceCompletes`.
+
+</details>
+
+### Kani proofs
+
+<details>
+<summary>All 22 Kani proof harnesses</summary>
+
+| Crate / module | `#[kani::proof]` harness | Proven property |
+| --- | --- | --- |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_blocks_active_offense` | Rejects active reverse-shell/hack-back payloads (`/dev/tcp`, `ncat`, `mkfifo`) |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_escape_normalization` | Normalizes escape sequences before passive-boundary checks |
+| `haldir-core::tarpit` | `verify_passive_sanitizer_parse_origin` | Validates allowed origin parsing without panic or bypass |
+| `haldir-core::tarpit` | `verify_tarpit_sink_token_tamper_and_tetris_unwinnable` | Stealth 40 B / Tetris 52 B wire roundtrip, symbolic 1-bit tamper rejection, out-of-range field rejection, unrestricted symbolic `u16` score panic-free Tetris transition + `board_penalty`, and `score <= 9,980 < 10,000` (pure non-`blake3` path) |
+| `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
+| `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
+| `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
+| `haldir-core::ja4` | `verify_ja4_client_hello_parser_never_panics_and_validates` | Panic-free pure Sans-IO TLS ClientHello FoxIO JA4 parsing, GREASE filtering, and exact 36-byte ASCII format bounds |
+| `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
+| `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
+| `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
+| `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, caps TTL, and rejects publicly routable IPs for plain `http://` |
+| `haldir-core::classifier` | `verify_peer_revocation_and_anti_entropy_safety` | Mesh cert-serial and node_id revocation normalization and anti-entropy snapshot admission uphold `InvAllowlistProtected` and reject revoked, self, expired, or node-local bans |
+| `haldir-core::sentinel` | `verify_sentinel_never_blocks_directly_and_respects_allowlist` | Sentinel verdicts uphold `InvSentinelNeverBlocksDirectly` (never `DropIp`/`DropCidr`), honor `allowlist_cidrs`, and fall back from `/64` `TarpitCidr` to `TarpitIp` on narrower allowlist overlap |
+| `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
+| `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
+| `haldir-core::waf` | 4 harnesses (`exclude_paths`, `rate_guard`, `time_bucket`, `script_probe_guard`) | Bounded WAF traversal exclusion, `AdaptiveRateGuard` & `ScriptProbeGuard` slot/dedup/capacity invariants, and panic-freedom |
+| `haldir-ebpf-common` | `verify_xdp_allowlist_precedence_and_ttl` | `evaluate_xdp_lookup` passes allowlists, expired TTLs, and tarpits |
+| `haldir-ebpf-common` | `verify_xdp_cidr_allowlist_and_tarpit_precedence` | `evaluate_xdp_lookup_with_cidr` enforces `allowlist > exact PASS_TO_TARPIT > CIDR DROP` |
+
+</details>
+
+### Fuzzing and supply-chain hardening
+
+- **16 coverage-guided `cargo-fuzz` targets:** `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`.
+- **Dependency policy:** `deny.toml` (`cargo-deny` + `cargo-audit`) bans `ring` and mock crates.
+- **Sandboxing:** Linux Landlock `ABI::V5` confines Haldir before its async runtime starts (pre-Tokio), and `haldir sandbox -- <CMD>` does the same for your backend.
+- **Binaries:** Full RELRO/PIE and Static PIE, verified with `readelf`, and signed CycloneDX 1.5 SBOMs (`haldir-sbom.cdx.json`).
+
+See [Parallel Deception & Hardening](../parallel-deception/#rust-hardening) and [Edge AI Sentinel](../sentinel/) for the complete hardening stack.

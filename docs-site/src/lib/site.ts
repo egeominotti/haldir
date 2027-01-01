@@ -6,7 +6,7 @@ export const RELEASES_URL = `${REPO_URL}/releases/latest`;
 export const LICENSE_URL = 'https://www.apache.org/licenses/LICENSE-2.0';
 
 export const TAGLINE =
-  'Self-hosted Rust proxy that spots AI agents with a hidden instruction and traps them in an endless maze of fake pages. No LLM calls. Nothing changes for people.';
+  'Haldir is a self-hosted proxy that catches AI hacking agents and traps them in an endless maze of fake pages. No LLM on the defender side, and nothing changes for real users.';
 
 export const OG_IMAGE = { path: 'og.png', width: 1200, height: 630, alt: 'Haldir: an AI agent is checked by the proxy and sent into a maze of fake pages, while the real app stays untouched.' };
 

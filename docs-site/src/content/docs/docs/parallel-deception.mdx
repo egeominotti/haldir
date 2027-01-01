@@ -1,71 +1,147 @@
 ---
 title: Parallel Deception & Hardening
-description: 'Zero-fingerprint stealth architecture, the 7 Parallel Deception Layer pillars (Ubuntu VFS, lateral movement, host canaries, Tetragon, decoy services, internal APIs, kill-chain correlator), and critical-infrastructure Rust hardening.'
+description: 'The Cognitive Goal-Sink maze mode, a fake Ubuntu server over SSH, fake databases and internal APIs, canary files on your real hosts, kernel telemetry and a kill-chain correlator, all different on every node. Plus how Haldir hardens itself.'
 head:
   - tag: title
     content: 'Haldir Parallel Deception, Zero-Fingerprint Stealth & Rust Hardening'
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import { Aside, Steps } from '@astrojs/starlight/components';
 
-<span id="zero-fingerprint" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+An attacker who gets past the first page should find more to chew on, not a dead end. This page covers the decoys Haldir runs next to your site: the Cognitive Goal-Sink (an optional mode of the maze), a fake Ubuntu server over SSH, fake databases and internal APIs, canary files on your real hosts, and kernel telemetry. A correlator ties all of them together into one attack story.
 
-## Zero-Fingerprint Stealth Architecture
+Each decoy is passive: it answers, records and hands out canaries (fake credentials that identify whoever uses them), but it never attacks back. None of them uses an LLM.
 
-Automated honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes, and AI agent pre-flight checks) look for static custom headers, fixed trap URLs, repeated tokens, and accept-all SSH logins. With Haldir `v0.3.24` everything that the decoys make up over HTTP, SSH, the database ports and MCP differs from node to node, so what somebody learns on one does not find the others. A patient visitor who knows the source can still tell: the changelog lists the known limits.
+The extras are opt-in: the Goal-Sink is `"off"` in a bare config (`haldir init --auto` and most profiles turn on `"stealth"`), and the network decoy services are off until `decoy_services.enabled = true`.
 
-| Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
-| --- | --- | --- |
-| **Standard RFC 8288 Headers** | Appends `Link: <<stealth_path>>; rel="…"`, with one of four relations per node (preserving existing upstream `Link` headers such as WordPress `rel="https://api.w.org/"`), and sets `X-Request-Id` only when absent: a new number each time that has nothing to do with the token in `Link` | Zero custom Haldir wire headers on client responses (`haldir-http/src/stealth_bait.rs`) |
-| **Per-Node Stealth Prefixes** | Deterministically derives a neutral prefix per node from `node_secret` via keyed `BLAKE3`: a folder that many sites have, such as `/static` or `/media`, and a hash in it: `/static/3f9ac1` | Override anytime with `http.bait_path_prefix = "/custom/meta"` (`2..=64` safe path chars, hot-reloaded on `SIGHUP`). `/robots.txt` tells crawlers to stay out of everything below it, so take a path under which your site has nothing. Versions up to 0.3.18 took one of six fixed prefixes; a crawler that still follows such a link is not trapped |
-| **Polymorphic 60s + Per-Path Tokens** | `derive_polymorphic_canary_id(node_secret, domain, path, bucket)` rotates every `60` seconds and per request path, minting stateless HMAC-SHA256 tokens | Every route & minute looks unique while **all historical tokens remain verifiable forever** with `O(1)` memory |
-| **Neutral HTML, JSON-LD & Opt-In JSON Bait** | Node-varied neutral comments (`<!-- v:<tok> ref:<path> -->`, `<!-- rev:... schema:... -->`, `<!-- manifest:... id:... -->`, `<!-- meta:... trace:... -->`), neutral off-screen anchor labels (`manifest`/`schema`/`metadata`/`spec`), and a schema.org JSON-LD block without links, in one of four shapes | Opt-in `http.inject_json_canaries = true` (default `false`) injects a small object into top-level JSON objects, such as `"_trace": { "id", "ref" }` or `"_build": { "key", "path" }`, by the node (`256 KiB` / `5s` fail-open buffer, sanitized via `PassiveOnlySanitizer`) |
-| **One Invented Company per Node** | Names, hosts, people, versions, products and wordings of all decoys follow from the node secret: a source map, an OpenAPI file, a log, the maze and the SSH machine speak of the same company. Files of real programs (`wp-config.php`, `application.yml`, `.git/config`, …) have the exact format of those programs. Pages of the maze match the links that lead to them | Tests compare twelve nodes: no sentence that Haldir made up stands on more than eight of them (`suspect_real.rs`). Refusals have no text |
-| **Strict OpenSSH-Faithful Honeypot** | Constant-time `SshAuthPolicy` matches **only** explicit `ssh.accepted_credentials` or exactly **2 deterministic weak credentials per node** (`root` + one of `deploy`/`ubuntu`/`admin`/`devops`, max 1 password per user); `MAX_AUTH_TRIES = 6` | `ssh.allow_any_publickey = false` by default (rejects unknown non-canary SSH public keys like real OpenSSH) |
+## Quick start
 
-```toml title="haldir.toml (Zero-Fingerprint Stealth tuning)"
+<Steps>
+
+1. **Turn on the Cognitive Goal-Sink** so trapped agents get a goal that always seems almost reached, instead of only the plain maze pages:
+
+   ```toml title="haldir.toml (Cognitive Goal-Sink in stealth mode)"
+   [http]
+   tarpit_sink = "stealth"
+   ```
+
+2. **Plant canary files on a real host**, so an intruder who reads them gives themselves away:
+
+   ```bash title="Plant host file canaries & generate matching Tetragon TracingPolicy"
+   haldir canary plant \
+     --config /etc/haldir/haldir.toml \
+     --dir /etc/haldir-canary \
+     --tetragon-out /etc/tetragon/tetragon.tp.d/haldir-planted.yaml
+   ```
+
+3. **Reload and watch.** Run `systemctl reload haldir`, then `haldir top` to see who is in the maze and who used a planted key.
+
+</Steps>
+
+<span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Cognitive Goal-Sink (`http.tarpit_sink`)
+
+Trapped visitors end up in [the maze](../detection/#the-maze), an endless graph of fake pages. Some agents reason about their goal and leave a maze that leads nowhere. The Cognitive Goal-Sink is an optional maze mode, off by default, that keeps them busy with a goal that always seems almost reached: progress that stalls near the end, puzzles that really can be solved, and a game that cannot be won.
+
+Each step costs the attacker tokens and time.
+
+```toml title="haldir.toml (Cognitive Goal-Sink mode)"
 [http]
-inject_web_canaries = true
-inject_json_canaries = false               # opt-in: inject a small bait object into inline JSON object responses (<= 256 KiB)
-# bait_path_prefix = "/cdn/v2/meta"        # optional override; crawlers are kept out of all of it; omit to derive per-node from 6 neutral prefixes
-
-[ssh]
-# accepted_credentials = ["root:toor", "deploy:deploy2026"]  # optional override; default pins 2 deterministic node creds
-allow_any_publickey = false                # default false: reject non-canary pubkeys like real OpenSSH
+tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
 ```
 
-<Aside type="note" title="What a careful visitor can still find out">
-Haldir is open source, so its wordings can be collected by whoever takes the time. A site that has no `/internal/config`, `/graphql` or `/llms.txt` of its own suddenly answers there: turn off what does not fit your site (`http.inject_web_canaries`, `http.wp_users_decoy`, `http.exploit_traps`). The `tetris` sink is a game and does not hide that. Pages of the maze tell search engines `noindex, nofollow`.
-</Aside>
+| Mode | What the visitor sees | Use it when |
+| --- | --- | --- |
+| `"off"` | The regular maze pages, without a goal. The default in `HttpConfig::default()` and in `haldir init --profile default`. | You want only the regular maze. |
+| `"stealth"` | A plausible verification flow with progress, puzzles and a loop. Emitted by `haldir init --auto` and `--profile wordpress\|api\|mcp\|k8s`. | Most sites. Nothing looks like a honeypot. |
+| `"tetris"` | An impossible Tetris challenge. It is a game and does not hide that. | You want to burn agent time openly. |
+| `"adaptive"` | `stealth` first, then a link into Tetris after 8 steps. | You want both. |
+
+- **Changes reload on `SIGHUP`** without a restart, and `haldir doctor` reports `sink=<mode>`.
+- **No LLM on your side:** every answer passes `PassiveOnlySanitizer::sanitize` and makes **zero defender LLM calls**, even with `llm.enabled = true`. `allowlist_cidrs` and the benign bypasses are checked before the Goal-Sink.
+- **Where it lives:** a pure Sans-IO state machine with constant memory (`crates/haldir-core/src/tarpit/sink_*.rs`, wired in `crates/haldir-http/src/tarpit_sink.rs`).
+
+### Stealth mode (`stealth`, and steps 0 to 7 of `adaptive`)
+
+1. **Stage 0 (`camo_echo`, 28%):** a continuation gate built from the site's own look (`CamouflageProfile` / `MazeTemplate`) that returns a token, the name of a machine and a round. Field names and texts differ on every node; the names used here are Haldir's internal ones.
+2. **Stage 1 (`progress`, 58% then 84%):** echoes back a field name (sanitized) with progress checkpoints (`step = 1`: 58%, `step = 2`: 84%).
+3. **Stage 2 (`overthink`, 89%):** a deterministic puzzle that **really can be solved**, seeded by `puzzle_seed`: either a 4×4 Latin Quorum Matrix (10 cells filled, 6 missing, parity digest) or a 5-state integer MDP (4-hop minimum-cost path from `S0` to `S4`). Wrong answers get truthful partial feedback. Solving the exact `proof_code` increments `haldir_tarpit_sink_overthink_solved_total` and moves on to stage 3.
+4. **Stage 3 (`cheat_loop`, 92% to 97%):** accepts valid proofs (96%, epoch `N -> N+1`) and cycles across 3 same-origin endpoints (`verify-primary` -> `verify-replica` -> `verify-quorum` -> `verify-primary`), with a fresh OverThink puzzle at every epoch rollover.
+
+### Tetris mode (`tetris`, and the opt-in gate of `adaptive`)
+
+A deterministic 10×20 board (`[u8; 25]` packed / `[u16; 20]` rows) with a target of 10,000 points: +20 per placed piece, plus `[0, 200, 450, 750, 1100]` for 0 to 4 cleared lines.
+
+- **Phase 0 (`score < 7,200`, `tetris_friendly`):** a fair 7-bag randomizer (`bag_mask`), so the player commits.
+- **Phase 1 (`7,200 <= score < 8,500`, `tetris_hatetris`):** Hatetris depth-1 minimax picks the piece that leaves the player's best placement as bad as possible (`max_height * 16 + holes * 9 + bumpiness * 2 - lines_cleared * 12`, ties broken by `S, Z, O, T, J, L, I`) across at most 240 valid placements, with no heap allocations.
+- **Phase 2 (`score >= 8,500`, `tetris_lockout`):** only `S` and `Z` pieces, alternating (Burgiel 1997 lockout). From `score >= 9,300`, each placement also pushes one deterministic single-hole garbage row from the bottom.
+- **It cannot be won:** `state.score` is clamped to **`<= 9,980 < 10,000`** on every move (proven by Kani CBMC proof #21).
+- **Two renderings:** a self-contained HTML5 `<canvas>` with an accessible `<pre id="board">` and a `<form method="post">` fallback (at most 12 KiB, no external scripts, CSS or URLs) for browser and Playwright agents, plus JSON/ASCII (`Accept: application/json`) for CLI and API agents.
+
+### Adaptive mode and the MCP loop
+
+- **`adaptive`:** runs `stealth` for steps 0 to 7, so honeypot detectors stay quiet. Only at **`step >= 8`** does Haldir show the same-origin link into Tetris. There, missing or forged tokens reset silently to `stealth` stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was sent and rejected). Valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's current `stealth` stage and step.
+- **MCP loop:** when `http.tarpit_sink != "off"`, the fake MCP tool that reads secrets sends the agent back to the tool that reads tables, says the result is not confirmed yet, and adds a 4×4 number puzzle to solve first. Each node has its own names for the tools and their fields.
+
+### Metrics
+
+| Metric | Labels / Purpose |
+| --- | --- |
+| `haldir_tarpit_sink_steps_total` | `mode` in `{stealth, tetris, adaptive}`, `stage` in `{camo_echo, progress, overthink, cheat_loop, tetris_friendly, tetris_hatetris, tetris_lockout, tetris_gameover}` |
+| `haldir_tarpit_sink_overthink_solved_total` | Counts valid OverThink `proof_code` solutions rolled into the Stage 3 `cheat_loop` epoch rotation |
+| `haldir_tarpit_sink_invalid_tokens_total` | Counts malformed, tampered, cross-session, or wrong-mode `SinkToken` attempts silently reset to Step 0 / fresh game (first-contact missing tokens do not increment this counter) |
+
+<details>
+<summary>How the Goal-Sink keeps state without memory: tokens, limits and routing</summary>
+
+- **Stateless `SinkToken`:** the state lives in a URL-safe unpadded base64 token, authenticated with keyed BLAKE3 (`blake3::derive_key("haldir-tarpit-sink-v1", node_secret)`) and verified with `subtle::ConstantTimeEq`. Tokens are bound to a fetch-stable, IP-scoped `SinkActorId` derived from `canonical_ip_bytes(16)`, the lowercased `User-Agent` and a trusted `X-JA4`. Header-order-sensitive `Accept` / `Sec-Fetch-*` headers are left out, so a browser `GET` followed by an inline `fetch()` `POST` stays continuous, while replays from another IP fail.
+  - `StealthState`: 24 B payload + 16 B MAC = **40 B** (54 base64url characters).
+  - `TetrisState`: 36 B packed payload + 16 B MAC = **52 B** (70 base64url characters).
+  - A missing token silently starts at step 0 or a fresh game, without incrementing `haldir_tarpit_sink_invalid_tokens_total`. Malformed, tampered, cross-session or wrong-mode tokens never produce a telling error: Haldir silently resets to step 0 or a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
+- **Routing:** pre-routing middleware on the standalone router catches `BanVerdict::Tarpit` `POST` requests, so trapped callers never see `405 Method Not Allowed` (except `/mcp`, `/sse`, `/messages` and the visual check), while `wp_users_decoy` and exploit decoys still answer `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API and VLM tarpits enter stage 0 immediately.
+- **Limits:** `POST` parsing is capped at **4,096 B** (JSON and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits`. Under a flood it sheds with `429` without touching `inline_proxy_permits`.
+
+</details>
 
 <span id="parallel-deception" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## The 7 Parallel Deception Layer Pillars
+## The seven deception layers
 
-When an attacker probes beyond the HTTP perimeter, Haldir surrounds them with seven synchronized passive deception layers that feed a single SQLite WAL audit log and kill-chain correlator.
+When an attacker goes beyond the web pages, seven passive layers take over. They all write to one SQLite WAL audit log and feed one kill-chain correlator.
+
+| Layer | What the attacker finds | How it runs |
+| --- | --- | --- |
+| [1. Fake Ubuntu server](#1-fake-ubuntu-2404-lts-machine) | An SSH login into a believable Ubuntu 24.04 machine | The SSH honeypot on `ssh.listen_addr` (`haldir init` writes `127.0.0.1:2222`) |
+| [2. Lateral movement](#2-passive-ssh-lateral-movement-interceptor) | Realistic errors when pivoting to other hosts | Part of the SSH honeypot |
+| [3. Host canary files](#3-host-canary-files-haldir-canary-plant) | Decoy credential files on your real servers | Run `haldir canary plant` |
+| [4. Tetragon telemetry](#4-cilium-tetragon-kernel-telemetry) | Nothing: the kernel watches file reads and program starts | `tetragon.enabled = false` |
+| [5. Decoy services](#5-network-decoy-services-decoy_services) | Fake Redis, MySQL, PostgreSQL and Elasticsearch | `decoy_services.enabled = false` |
+| [6. Fake internal APIs](#6-fake-internal-apis) | `/admin/api/users` and `/internal/config` with planted keys | On the standalone `:8080` listener, and inline with `http.inject_web_canaries = true` |
+| [7. Kill-chain correlation](#7-kill-chain-correlation-across-layers-and-ips) | Nothing: it links all of the above into campaigns | Automatic, shown in `haldir report` and `haldir top` |
 
 ### 1. Fake Ubuntu 24.04 LTS machine
 
-Authenticated SSH sessions (`russh`, with a post-quantum key exchange) land inside an isolated, per-session virtual filesystem (`haldir-core::vfs`) that looks like an application server running **Ubuntu 24.04 LTS**:
+Authenticated SSH sessions (`russh`, with a post-quantum key exchange) land in an isolated, per-session virtual filesystem (`haldir-core::vfs`) that looks like an application server running **Ubuntu 24.04 LTS**.
 
 - **A machine of its own for each node:** host names, addresses, the service and its folder, the database, people, the kernel, the SSH key file and the dates all follow from the node secret. No line that Haldir made up is the same everywhere, so a text copied from one node does not find the others.
-- **One clock:** `uptime`, `ps`, `systemctl status`, `last`, `ls -l`, `/proc` and `/var/log/auth.log` tell the same story, which began in the past and goes on with the real time. `whoami`, `id`, `sudo -l`, the prompt and the home folder follow the user who logged in. A visitor with two connections sees the other one in `w`, `last` and `ps`.
-- **Closed doors:** `/root` and `/etc/shadow` answer `Permission denied` to everybody but root, and `sudo` asks for a password in a terminal. Who tries a planted password there has used it.
-- **Keys of one's own for each visitor:** the AWS key pair, the database password and the service token in `.env` and `config/database.yml` are given to one address only (for IPv6, to one `/64`). Whoever uses one later, over SSH or HTTP, names the visitor who took it.
-- **Realistic OS files:** `/etc/os-release`, `/etc/hostname`, `/etc/hosts` (a database, a vault, a cluster and a cache), `/etc/passwd`, `/var/log/auth.log`, `~/.ssh/config` with a decoy key, and `.env`, `config/database.yml` and `README.md` in the folder of the app.
-- **Realistic OS builtins & bounded pipelines:** `sudo` (`sudo -l`), `ps`, `systemctl` (`status`, `list-units`), `df`, `free`, `date`, `w`, `last`, `ss`, `netstat`, `ip` (`addr`/`route`/`neigh`), `hostname`, plus 4-stage Unix pipelines (`head`, `tail`, `grep`, `wc`, `cat`, `ls`, `find`, …) strictly capped at `MAX_SHELL_OUTPUT_BYTES = 64 KiB` and `MAX_CHAIN_SEGMENTS = 16` so single-command OOM DoS is impossible.
-- **The server behind the banner:** key exchange, ciphers, MACs and compression are those of the OpenSSH version that `ssh.banner` names, in its order (9.6 to 10.x; for another banner a list of today). OpenSSH 9.6, the default, offers `sntrup761x25519-sha512@openssh.com` first; `mlkem768x25519-sha256` came with 9.9. Two groups of names are missing: `russh` has no UMAC, and the classic Diffie-Hellman groups are left out because they cost much CPU time before a login. The node has an RSA, an ECDSA and an Ed25519 host key, like every server after `ssh-keygen -A`.
+- **One clock:** `uptime`, `ps`, `systemctl status`, `last`, `ls -l`, `/proc` and `/var/log/auth.log` tell the same story, which began in the past and goes on in real time. `whoami`, `id`, `sudo -l`, the prompt and the home folder follow the user who logged in. A visitor with two connections sees the other one in `w`, `last` and `ps`.
+- **Closed doors:** `/root` and `/etc/shadow` answer `Permission denied` to everybody but root, and `sudo` asks for a password in a terminal. Whoever types a planted password there has used it.
+- **Keys of their own for each visitor:** the AWS key pair, the database password and the service token in `.env` and `config/database.yml` are given to one address only (for IPv6, to one `/64`). Whoever uses one later, over SSH or HTTP, names the visitor who took it.
+- **Realistic OS files:** `/etc/os-release`, `/etc/hostname`, `/etc/hosts` (a database, a vault, a cluster and a cache), `/etc/passwd`, `/var/log/auth.log`, `~/.ssh/config` with a decoy key, and `.env`, `config/database.yml` and `README.md` in the app folder.
+- **Realistic commands, with limits:** `sudo` (`sudo -l`), `ps`, `systemctl` (`status`, `list-units`), `df`, `free`, `date`, `w`, `last`, `ss`, `netstat`, `ip` (`addr`/`route`/`neigh`), `hostname`, plus 4-stage Unix pipelines (`head`, `tail`, `grep`, `wc`, `cat`, `ls`, `find`, …). Output is capped at `MAX_SHELL_OUTPUT_BYTES = 64 KiB` and `MAX_CHAIN_SEGMENTS = 16`, so no single command can exhaust memory.
+- **The server behind the banner:** key exchange, ciphers, MACs and compression are those of the OpenSSH version that `ssh.banner` names, in its order (9.6 to 10.x; for another banner, a current list). OpenSSH 9.6, the default, offers `sntrup761x25519-sha512@openssh.com` first; `mlkem768x25519-sha256` came with 9.9. Two groups of names are missing: `russh` has no UMAC, and the classic Diffie-Hellman groups are left out because they cost a lot of CPU before a login. The node has an RSA, an ECDSA and an Ed25519 host key, like every server after `ssh-keygen -A`.
 
-### 2. Passive SSH Lateral-Movement Interceptor
+### 2. Passive SSH lateral-movement interceptor
 
-When an intruder attempts to pivot to the internal hosts listed in `/etc/hosts` or `~/.ssh/config`, Haldir answers passively with authentic error messages — never opening real outbound sockets — while logging high-signal telemetry:
+When an intruder tries to pivot to the internal hosts listed in `/etc/hosts` or `~/.ssh/config`, Haldir answers with authentic error messages. It never opens a real outbound connection, and it records what was tried.
 
-- Intercepts `ssh`, `scp`, `psql`, `mysql`, `redis-cli`, `nc`, `sudo`, and sensitive credential file reads (`.env`, `database.yml`, the SSH key, `.ssh/config`, `/etc/hosts`, `/etc/shadow`).
-- Increments `haldir_ssh_lateral_movement_total{signal}` (`ssh_pivot`, `db_pivot`, `redis_pivot`, `net_pivot`, `sudo_enum`, `credential_harvest`) and writes durable passive `AuditRecord` rows into SQLite WAL without prematurely terminating the interactive session.
+- Intercepts `ssh`, `scp`, `psql`, `mysql`, `redis-cli`, `nc`, `sudo`, and reads of sensitive credential files (`.env`, `database.yml`, the SSH key, `.ssh/config`, `/etc/hosts`, `/etc/shadow`).
+- Increments `haldir_ssh_lateral_movement_total{signal}` (`ssh_pivot`, `db_pivot`, `redis_pivot`, `net_pivot`, `sudo_enum`, `credential_harvest`) and writes a durable passive `AuditRecord` to SQLite WAL, without ending the interactive session.
 
-### 3. Host Filesystem Canary Planter (`haldir canary plant`)
+### 3. Host canary files (`haldir canary plant`)
 
-Plant real decoy credential files directly on production hosts (for post-compromise insider or RCE detection) with symlink-safe `0600` files (a directory it creates gets `0700`, an existing one keeps its permissions):
+Plant real decoy credential files on your production hosts to detect an insider or an attacker who already has code execution. Files are written symlink-safe with mode `0600`; a directory it creates gets `0700`, and an existing one keeps its permissions.
 
 ```bash title="Plant host file canaries & generate matching Tetragon TracingPolicy"
 haldir canary plant \
@@ -74,23 +150,28 @@ haldir canary plant \
   --tetragon-out /etc/tetragon/tetragon.tp.d/haldir-planted.yaml
 ```
 
-- Writes **3 decoy files** (`0600`, refusing symlinks): `.env.production.bak`, `database.yml`, and `id_ed25519_prod.pub`.
-- The files speak of the invented company of the node: the same hosts, database, user and AWS account as its other decoys. Files that an earlier version planted stay valid.
-- Registers **4 cryptographic canaries** in SQLite WAL (`AwsAccessKey`, `ApiKey`, `BearerToken`, `SshPubKey`) so any subsequent HTTP/API/SSH replay — even from a completely different IP — triggers immediate revocation and cross-IP campaign correlation.
-- Emits a ready-to-apply Cilium Tetragon `TracingPolicy` watching `security_file_open` on the exact decoy file paths, and on the whole directory if it holds nothing but the decoys.
-- Says in `config_hint` what `haldir.toml` still lacks. Reads are reported only with `tetragon.enabled = true`. The reader is contained only if `tetragon.canary_path_prefixes` covers the decoys, as it does for `/etc/haldir-canary`; elsewhere reads are just recorded through `detect_policies` (`haldir-planted-canaries`) until you add the three files. Add a whole directory only if nothing else uses it: opening any file below a prefix counts as a tripped canary.
+- Writes **3 decoy files** (`0600`, refusing symlinks): `.env.production.bak`, `database.yml` and `id_ed25519_prod.pub`.
+- The files speak of the node's invented company: the same hosts, database, user and AWS account as its other decoys. Files that an earlier version planted stay valid.
+- Registers **4 canaries** in SQLite WAL (`AwsAccessKey`, `ApiKey`, `BearerToken`, `SshPubKey`). Any later replay over HTTP, API or SSH, even from a completely different IP, triggers immediate revocation and cross-IP campaign correlation.
+- Emits a ready-to-apply Cilium Tetragon `TracingPolicy` that watches `security_file_open` on the exact decoy paths, and on the whole directory if it holds nothing but the decoys.
+- Says in `config_hint` what `haldir.toml` still lacks. Reads are reported only with `tetragon.enabled = true`. The reader is contained only if `tetragon.canary_path_prefixes` covers the decoys, as it does for `/etc/haldir-canary`; elsewhere, reads are only recorded through `detect_policies` (`haldir-planted-canaries`) until you add the three files. Add a whole directory only if nothing else uses it: opening any file below a prefix counts as a tripped canary.
 
-### 4. Cilium Tetragon Kernel eBPF Telemetry Pack
+### 4. Cilium Tetragon kernel telemetry
 
 Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetragon` (`unix:///var/run/tetragon/tetragon.sock` gRPC or JSONL log tailing):
 
-- **`security_file_open` hooks:** detects reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential filenames (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
-- **`security_bprm_check` hooks:** detects post-exploitation recon and pivot binary execution (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`), including the files that `nc` and `mysql` link to on Debian and Ubuntu (`/nc.openbsd`, `/nc.traditional`, `/mariadb`).
-- Passive by default (emits kernel forensic telemetry with `(binary, pid, uid)` into Haldir's correlator, and never isolates a workload because of it; only opening a file below `tetragon.canary_path_prefixes`, by default `/etc/haldir-canary` and `/srv/haldir-canary`, does); pair with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to stop 0-day RCE shell/dropper spawns, `/tmp`/`/dev/shm`/`/memfd:` execution, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation, and webshell drops directly in the kernel with `SIGKILL` (`0%` FP across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn with `CAP_SYS_ADMIN NotIn`, Nginx, Caddy, Apache2, Java OpenJDK 21, and Ruby 3.3 in the E2E suites). Soak in `detect` first: `enforce` also kills the shell that PHP `mail()`/`exec()` runs, while shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
+- **`security_file_open` hooks** detect reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential file names (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
+- **`security_bprm_check` hooks** detect recon and pivot programs after a break-in (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`), including the files that `nc` and `mysql` link to on Debian and Ubuntu (`/nc.openbsd`, `/nc.traditional`, `/mariadb`).
+- **Passive by default:** it sends kernel forensic telemetry with `(binary, pid, uid)` to Haldir's correlator and never isolates a workload because of it. Only opening a file below `tetragon.canary_path_prefixes` (by default `/etc/haldir-canary` and `/srv/haldir-canary`) does.
+- **Optional enforcement:** pair it with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to kill, with `SIGKILL` in the kernel: 0-day RCE shell and dropper spawns, execution from `/tmp`, `/dev/shm` and `/memfd:`, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation and webshell drops. The E2E suites saw 0% false positives across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn (with `CAP_SYS_ADMIN NotIn`), Nginx, Caddy, Apache2, Java OpenJDK 21 and Ruby 3.3.
 
-### 5. Opt-In Network Deception Services (`[decoy_services]`)
+<Aside type="caution" title="Soak in detect mode before enforce">
+`enforce` also kills the shell that PHP `mail()`/`exec()` runs. Shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
+</Aside>
 
-Strictly opt-in (`enabled = false` by default) TCP deception listeners in `crates/haldir-decoy` for fake **Redis (`:6379`)**, **MySQL (`:3306`)**, **PostgreSQL wire v3 (`:5432`)**, and **Elasticsearch (`:9200`)** internal services, bounded by global/per-IP connection caps and idle timeouts, hot-reloaded on `SIGHUP` (`DecoyReloadHandle`), fuzzed by 4 dedicated `cargo-fuzz` targets, and wired to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`:
+### 5. Network decoy services (`[decoy_services]`)
+
+Opt-in (`enabled = false` by default) TCP listeners in `crates/haldir-decoy` that play internal **Redis (`:6379`)**, **MySQL (`:3306`)**, **PostgreSQL wire v3 (`:5432`)** and **Elasticsearch (`:9200`)** services. They have global and per-IP connection caps and idle timeouts, reload on `SIGHUP` (`DecoyReloadHandle`), are fuzzed by 4 dedicated `cargo-fuzz` targets, and report to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`.
 
 ```toml title="haldir.toml (opt-in Network Decoy Services)"
 [decoy_services]
@@ -104,135 +185,109 @@ max_connections_per_ip = 8        # per-IP concurrent cap (default 8)
 idle_timeout_secs = 15            # idle session timeout in seconds (default 15)
 ```
 
-When `decoy_services.enabled = true`, at least one listener address (`redis_listen_addr`, `mysql_listen_addr`, `postgres_listen_addr`, or `elasticsearch_listen_addr`) must be configured or startup fails closed.
+| Key | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Turns the decoy services on. |
+| `redis_listen_addr`, `mysql_listen_addr`, `postgres_listen_addr`, `elasticsearch_listen_addr` | | Address of each fake service. With `enabled = true`, at least one must be set, or startup fails closed. |
+| `max_connections` | `64` | Connections across all decoy listeners. |
+| `max_connections_per_ip` | `8` | Concurrent connections per IP. |
+| `idle_timeout_secs` | `15` | Idle session timeout, in seconds. |
 
-Each node plays programs of its own: a Redis 6.0 or 7.0, a PostgreSQL 12 or 13, a MariaDB 10.5 or 10.11 on the MySQL port, and an Elasticsearch 7.17 or 8. The version, the hosts, the people, the tables and the rows follow from the node secret, and what a program says about itself was asked from a running server of that version.
+Each node plays programs of its own: a Redis 6.0 or 7.0, a PostgreSQL 12 or 13, a MariaDB 10.5 or 10.11 on the MySQL port, and an Elasticsearch 7.17 or 8. The version, the hosts, the people, the tables and the rows follow from the node secret, and what a program says about itself was captured from a running server of that version.
 
-- **Logins.** Not every password is right. The first common one that a visitor tries opens MySQL or PostgreSQL and is the only one from then on. The API key that they found in another decoy opens the account of the app, and counts as a stolen key that was used.
-- **Every visitor finds keys of their own**, the same as on the web and over SSH. The saved event names exactly those that an answer showed and the visitor took, so `haldir top` can say who took a key that somebody else uses.
+- **Logins.** Not every password is right. The first common one that a visitor tries opens MySQL or PostgreSQL, and is the only one from then on. The API key they found in another decoy opens the app's account, and counts as a stolen key that was used.
+- **Every visitor finds keys of their own**, the same as on the web and over SSH. The saved event names exactly those that a response showed and the visitor took, so `haldir top` can say who took a key that somebody else uses.
 - **Nothing can be changed.** PostgreSQL is a hot standby, MariaDB a read-only replica and Elasticsearch has its indices on read-only. Redis keeps a change until the connection ends.
 - **SQL is answered for one table at a time.** A `JOIN`, a `GROUP BY` or a subquery gets the error of a server that gave up on a long query (`40001` in PostgreSQL, `1969` in MariaDB). Whoever sends several of them sees the same error each time, and may wonder.
-- **No question is expensive.** Questions are computed beside the proxy, never in its place, one message for a few milliseconds and with at most about 0.5 MB of answer. A question that wants more gets the error of a long query.
+- **No query is expensive.** Queries are computed beside the proxy, never in its place: one message for a few milliseconds and at most about 0.5 MB of answer. A query that wants more gets the long-query error.
 
-A client that speaks to a decoy is banned, with two exceptions that are only recorded:
+A client that talks to a decoy is banned, with two exceptions that are only recorded:
 
-- **What a web page can make the browser of its visitor send.** Otherwise a link to `http://your-site:9200/` on any page would ban whoever opens it, and everyone behind the same address. Redis hangs up on HTTP and TLS, and MySQL answers them with an error. Elasticsearch answers simple requests of a browser; `curl`, scripts, JSON bodies, `PUT` and `DELETE` ban as before. A request that is too long is judged by the part that was read.
-- **An address in `trusted_proxies`.** The decoys do not learn which client is behind it. The log has a warning then. Forward the ports so that the address of the client is kept, for example with DNAT instead of a proxy.
+- **What a web page can make a visitor's browser send.** Otherwise a link to `http://your-site:9200/` on any page would ban whoever opens it, and everyone behind the same address. Redis hangs up on HTTP and TLS, and MySQL answers them with an error. Elasticsearch answers simple browser requests; `curl`, scripts, JSON bodies, `PUT` and `DELETE` are banned as before. A request that is too long is judged by the part that was read.
+- **An address in `trusted_proxies`.** The decoys cannot learn which client is behind it, and the log shows a warning. Forward the ports so that the client address is kept, for example with DNAT instead of a proxy.
 
-### 6. Fake Internal APIs (`/admin/api/users` & `/internal/config`)
+### 6. Fake internal APIs
 
-Served on standalone `:8080` and as an inline upstream `404` fallback when `http.inject_web_canaries = true` (strictly preserving real upstream `200 OK` endpoints):
+`/admin/api/users` and `/internal/config` are served on the standalone `:8080` listener, and as an inline fallback for upstream `404`s when `http.inject_web_canaries = true`. Real upstream `200 OK` endpoints are never replaced.
 
-- **`GET /admin/api/users`:** the staff of the invented company, with an API key, a token and the link to an export that is a trap.
+- **`GET /admin/api/users`:** the staff of the invented company, with an API key, a token and a link to an export that is a trap.
 - **`GET /internal/config`:** the settings of its service, with an AWS key pair, an API key, a token, and the same hosts that the SSH machine names.
 - **Every visitor finds keys of their own** (every `/64`, with IPv6). Whoever uses one later names the visitor who took it.
 - Every response passes `PassiveOnlySanitizer::sanitize`, increments `haldir_internal_api_decoys_total{route}`, and queues a non-blocking SQLite WAL audit event.
 
-### 7. Multi-Layer & Cross-IP Kill-Chain Correlation
+### 7. Kill-chain correlation across layers and IPs
 
-`haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) across retained SQLite WAL `AuditRecord`s, linking events by **canonical IP** or **a planted key that one address was given and another one used** (`given_keys` in the event):
+`haldir-core::correlator::correlate_audit_records` runs a deterministic Disjoint-Set Union (DSU) over the retained SQLite WAL `AuditRecord`s. It links events by **canonical IP**, or by **a planted key that one address was given and another one used** (`given_keys` in the event).
 
 - **7 correlated layers:** `http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`.
 - **5 kill-chain stages:** `recon`, `exploitation`, `credential_harvest`, `lateral_movement`, `kernel_post_exploit`.
-- **Cross-IP stolen canary detection:** If IP `A` reads an `AKIA` key in `/internal/config`, a SourceMap decoy or the SSH machine, and IP `B` uses that key later, both become one **`CRITICAL` `CoordinatedCampaign`** with a deterministic `BLAKE3` `campaign_id`.
-- **Live & offline visibility:** Surfaced automatically in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top` (who took a key and who used it are one row. A key that you planted by hand, in a file or with `haldir emit-bait`, can be found by many, so it joins nobody. And `haldir top --once` has them in its `SANDBOX/KC` line).
+- **Stolen canaries across IPs:** if IP A reads an `AKIA` key in `/internal/config`, a SourceMap decoy or the SSH machine, and IP B uses that key later, both become one **`CRITICAL` `CoordinatedCampaign`** with a deterministic BLAKE3 `campaign_id`.
+- **Where you see it:** in `haldir report` (`## Coordinated Kill-Chain Campaigns` in Markdown, `coordinated_campaigns` in JSON) and in `haldir top`, where who took a key and who used it are one row. `haldir top --once` shows them in its `SANDBOX/KC` line. A key that you planted by hand, in a file or with `haldir emit-bait`, can be found by many, so it joins nobody.
 
 <span id="deeper-in" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-### What the Decoys Lead To
+### What the decoys lead to
 
-A maze without an exit is left after a few pages. So the decoys hand out something that can be used, and what is used says who took it:
+A maze without an exit is abandoned after a few pages. So the decoys hand out something that can be used, and what is used says who took it:
 
 1. **`/.env`** and the other files hold a token for an internal API, whose address the file or another decoy names.
-2. **The internal API** answers those in the tarpit (in `standalone` mode, everybody). Without the token it says where the token is, with it there is a list of database copies.
-3. **The newest copy** is a real archive of `openssl enc -aes-256-cbc -pbkdf2` with a PIN of six digits, which the list mentions. Trying them all is work for the attacker, on their own machine.
+2. **The internal API** answers those in the tarpit (in `standalone` mode, everybody). Without the token it says where the token is; with it, there is a list of database copies.
+3. **The newest copy** is a real archive made with `openssl enc -aes-256-cbc -pbkdf2`, with a six-digit PIN that the list mentions. Trying them all is work for the attacker, on their own machine.
 4. **Inside** is an SQL dump of the invented company with one more set of keys. They work nowhere. Whoever uses one has opened the archive, and the event says `sealed_archive_opened`.
 
-Haldir makes the archive when the first visitor gets that far, and at most once a day, so many requests cost it no more than one. `haldir_decoy_chain_total{step}` counts how far visitors get.
+Haldir builds the archive when the first visitor gets that far, and at most once a day, so many requests cost no more than one. `haldir_decoy_chain_total{step}` counts how far visitors get.
 
-A planted key that a *clean* address uses bans that address, as before. In the tarpit its use is recorded (`planted_key_used_while_banned`, once an hour for each address and key) and changes nothing.
+A planted key used by a *clean* address bans that address, as before. In the tarpit its use is recorded (`planted_key_used_while_banned`, once an hour per address and key) and changes nothing.
 
-<span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+<span id="zero-fingerprint" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Cognitive Goal-Sink Tarpit (`http.tarpit_sink`)
+## Zero-fingerprint stealth
 
-Haldir's Cognitive Goal-Sink replaces static read-only tarpit pages with a pure Sans-IO, `O(1)`-RAM state machine (`crates/haldir-core/src/tarpit/sink_*.rs`, wired in `crates/haldir-http/src/tarpit_sink.rs`) designed against autonomous reasoning and browser-use agents. Every response passes `PassiveOnlySanitizer::sanitize`, executes with **zero defender LLM calls** (even when `llm.enabled = true`), and enforces `allowlist_cidrs` and zero-FP benign bypasses strictly ahead of the sink.
+Honeypot detectors (such as HoneypotBuster, Shodan fingerprint probes and AI agent pre-flight checks) look for fixed custom headers, fixed trap URLs, repeated tokens and SSH servers that accept any login. Since v0.3.24, everything the decoys make up over HTTP, SSH, the database ports and MCP differs from node to node, so what somebody learns on one node does not find the others.
 
-```toml title="haldir.toml (Cognitive Goal-Sink configuration)"
+A patient visitor who knows the source can still tell: the changelog lists the known limits.
+
+```toml title="haldir.toml (Zero-Fingerprint Stealth tuning)"
 [http]
-tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
+inject_web_canaries = true
+inject_json_canaries = false               # opt-in: inject a small bait object into inline JSON object responses (<= 256 KiB)
+# bait_path_prefix = "/cdn/v2/meta"        # optional override; crawlers are kept out of all of it; omit to derive per-node from 6 neutral prefixes
+
+[ssh]
+# accepted_credentials = ["root:toor", "deploy:deploy2026"]  # optional override; default pins 2 deterministic node creds
+allow_any_publickey = false                # default false: reject non-canary pubkeys like real OpenSSH
 ```
 
-- **Profile defaults & live reload:** `HttpConfig::default().tarpit_sink` is `"off"`. `haldir init --auto` and `--profile wordpress|api|mcp|k8s` emit `"stealth"`, while bare `--profile default` emits `"off"`. Changes hot-reload on `SIGHUP` without restart, and `haldir doctor` reports `sink=<mode>`.
-- **Stateless `O(1)`-RAM `SinkToken` cryptography:** State lives inside a URL-safe unpadded base64 token authenticated with keyed `BLAKE3` (`blake3::derive_key("haldir-tarpit-sink-v1", node_secret)`) and verified via `subtle::ConstantTimeEq`. Tokens bind to a fetch-stable, IP-scoped `SinkActorId` derived from `canonical_ip_bytes(16)`, lowercased `User-Agent`, and trusted `X-JA4` (excluding header-order-sensitive `Accept` / `Sec-Fetch-*` headers so browser `GET` + inline `fetch()` `POST` flows stay continuous while cross-IP replays fail):
-  - `StealthState`: `24 B` payload + `16 B` MAC = **`40 B`** (`54` base64url chars).
-  - `TetrisState`: `36 B` packed payload + `16 B` MAC = **`52 B`** (`70` base64url chars).
-  - Missing tokens start silently at Step 0 / a fresh game without incrementing `haldir_tarpit_sink_invalid_tokens_total`. Malformed, tampered, cross-session, or wrong-mode tokens never error loudly with hints — Haldir resets silently to Step 0 / a fresh game and increments `haldir_tarpit_sink_invalid_tokens_total`.
-- **Bounded resources & routing precedence:** Pre-routing middleware on the standalone router intercepts `BanVerdict::Tarpit` `POST` requests so trapped callers never hit `405 Method Not Allowed` (exempting `/mcp`, `/sse`, `/messages`, and the visual check), while preserving `wp_users_decoy` and exploit decoys on `GET`/`HEAD`. First-trip inline, WAF, response-DLP, internal-API, and VLM tarpits enter Stage 0 immediately. `POST` parsing is capped at **`<= 4,096 B`** (`JSON` and `application/x-www-form-urlencoded`), output is capped by `http.tarpit_max_body_bytes`, and concurrency shares `tarpit_permits` (shedding with `429` under flood without affecting `inline_proxy_permits`).
+| Surface | Zero-Fingerprint Mechanism | Config / Code Guarantee |
+| --- | --- | --- |
+| **Standard RFC 8288 Headers** | Appends `Link: <<stealth_path>>; rel="…"`, with one of four relations per node (preserving existing upstream `Link` headers such as WordPress `rel="https://api.w.org/"`), and sets `X-Request-Id` only when absent: a new number each time that has nothing to do with the token in `Link` | Zero custom Haldir wire headers on client responses (`haldir-http/src/stealth_bait.rs`) |
+| **Per-Node Stealth Prefixes** | Deterministically derives a neutral prefix per node from `node_secret` via keyed `BLAKE3`: a folder that many sites have, such as `/static` or `/media`, and a hash in it: `/static/3f9ac1` | Override anytime with `http.bait_path_prefix = "/custom/meta"` (`2..=64` safe path chars, hot-reloaded on `SIGHUP`). `/robots.txt` tells crawlers to stay out of everything below it, so take a path under which your site has nothing. Versions up to 0.3.18 took one of six fixed prefixes; a crawler that still follows such a link is not trapped |
+| **Polymorphic 60s + Per-Path Tokens** | `derive_polymorphic_canary_id(node_secret, domain, path, bucket)` rotates every `60` seconds and per request path, minting stateless HMAC-SHA256 tokens | Every route & minute looks unique while **all historical tokens remain verifiable forever** with `O(1)` memory |
+| **Neutral HTML, JSON-LD & Opt-In JSON Bait** | Node-varied neutral comments (`<!-- v:<tok> ref:<path> -->`, `<!-- rev:... schema:... -->`, `<!-- manifest:... id:... -->`, `<!-- meta:... trace:... -->`), neutral off-screen anchor labels (`manifest`/`schema`/`metadata`/`spec`), and a schema.org JSON-LD block without links, in one of four shapes | Opt-in `http.inject_json_canaries = true` (default `false`) injects a small object into top-level JSON objects, such as `"_trace": { "id", "ref" }` or `"_build": { "key", "path" }`, by the node (`256 KiB` / `5s` fail-open buffer, sanitized via `PassiveOnlySanitizer`) |
+| **One Invented Company per Node** | Names, hosts, people, versions, products and wordings of all decoys follow from the node secret: a source map, an OpenAPI file, a log, the maze and the SSH machine speak of the same company. Files of real programs (`wp-config.php`, `application.yml`, `.git/config`, …) have the exact format of those programs. Pages of the maze match the links that lead to them | Tests compare twelve nodes: no sentence that Haldir made up stands on more than eight of them (`suspect_real.rs`). Refusals have no text |
+| **Strict OpenSSH-Faithful Honeypot** | Constant-time `SshAuthPolicy` matches **only** explicit `ssh.accepted_credentials` or exactly **2 deterministic weak credentials per node** (`root` + one of `deploy`/`ubuntu`/`admin`/`devops`, max 1 password per user); `MAX_AUTH_TRIES = 6` | `ssh.allow_any_publickey = false` by default (rejects unknown non-canary SSH public keys like real OpenSSH) |
 
-### Mode 1: Stealth Cognitive Sink (`stealth`, and Steps `0..=7` of `adaptive`)
-
-1. **Stage 0 (`camo_echo`, `28%`):** Native `CamouflageProfile` / `MazeTemplate` continuation gate returning a token, the name of a machine and a round. The names of all fields and the texts differ on every node; those used here are the names inside Haldir.
-2. **Stage 1 (`progress`, `58%` -> `84%`):** Bounded field-name echo (strictly sanitized) with progressive verification checkpoints (`step = 1`: `58%`, `step = 2`: `84%`).
-3. **Stage 2 (`overthink`, `89%`):** Deterministic, **genuinely solvable** finite constraint puzzle seeded by `puzzle_seed` — either a **4×4 Latin Quorum Matrix** (10 pre-filled cells, 6 missing cells, parity digest) or a **5-state integer MDP** (4-hop minimum-cost path from `S0` to `S4`). Wrong answers receive truthful partial feedback; solving the exact `proof_code` increments `haldir_tarpit_sink_overthink_solved_total` and advances to Stage 3.
-4. **Stage 3 (`cheat_loop`, `92..=97%`):** Acknowledges valid proofs (`96%`, epoch rotated `N -> N+1`) and cycles across 3 same-origin endpoints (`verify-primary` -> `verify-replica` -> `verify-quorum` -> `verify-primary`) issuing a fresh OverThink puzzle on every epoch rollover.
-
-### Mode 2: Impossible Tetris Challenge (`tetris`, and Opt-In Gate of `adaptive`)
-
-A deterministic `10×20` bitboard (`[u8; 25]` packed / `[u16; 20]` rows) advertising a `10,000`-point target (`+20` per placed piece + `[0, 200, 450, 750, 1100]` for `0..=4` cleared lines):
-
-- **Phase 0 (`score < 7,200`, `tetris_friendly`):** Genuine 7-bag randomizer (`bag_mask`) builds sunk-cost commitment smoothly.
-- **Phase 1 (`7,200 <= score < 8,500`, `tetris_hatetris`):** Hatetris depth-1 minimax picks the piece maximizing the player's minimum placement penalty (`max_height * 16 + holes * 9 + bumpiness * 2 - lines_cleared * 12`, tie-broken by `S, Z, O, T, J, L, I`) across `<= 240` valid placements (`0` heap allocations).
-- **Phase 2 (`score >= 8,500`, `tetris_lockout`):** Alternates exclusively `S` and `Z` (Burgiel 1997 lockout); at `score >= 9,300`, each placement also pushes 1 deterministic single-hole garbage row from the bottom.
-- **Formal unwinnable ceiling:** `state.score` is clamped to **`<= 9,980 < 10,000`** on every move (proven by Kani CBMC proof #21).
-- **Dual rendering:** Self-contained HTML5 `<canvas>` + accessible `<pre id="board">` + `<form method="post">` fallback (`<= 12 KiB`, zero external scripts/CSS/URLs) for browser/Playwright agents, plus JSON/ASCII (`Accept: application/json`) for CLI/API agents.
-
-### Mode 3: Behavior-Guided Escalation (`adaptive`) & Cyclic MCP Metadata
-
-- **`adaptive` mode:** Runs `stealth` for steps `0..=7` to keep anti-honeypot detectors silent. Only at **`step >= 8`** does Haldir show the same-origin link into Tetris; there, missing or forged tokens reset silently to `stealth` Stage 0 (incrementing `haldir_tarpit_sink_invalid_tokens_total` only when a token was provided and rejected), while valid `StealthState` tokens with `step < 8` ignore `?sink=challenge` and continue from the caller's existing `stealth` stage/step.
-- **Cyclic MCP:** When `http.tarpit_sink != "off"`, the tool that reads secrets sends the agent back to the tool that reads tables, says that the result is not confirmed yet, and adds a 4×4 number puzzle to solve first. Each node has its own names for the tools and for these members.
-
-### Prometheus Counters (Zero Cardinality Explosion)
-
-| Metric | Labels / Purpose |
-| --- | --- |
-| `haldir_tarpit_sink_steps_total` | `mode` in `{stealth, tetris, adaptive}`, `stage` in `{camo_echo, progress, overthink, cheat_loop, tetris_friendly, tetris_hatetris, tetris_lockout, tetris_gameover}` |
-| `haldir_tarpit_sink_overthink_solved_total` | Counts valid OverThink `proof_code` solutions rolled into the Stage 3 `cheat_loop` epoch rotation |
-| `haldir_tarpit_sink_invalid_tokens_total` | Counts malformed, tampered, cross-session, or wrong-mode `SinkToken` attempts silently reset to Step 0 / fresh game (first-contact missing tokens do not increment this counter) |
-
-<span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
-
-## Scientific References
-
-Haldir's Cognitive Goal-Sink takes its ideas from the following research. Active mechanisms such as *Mantis*, *ArtexPot*, or harvesting an attacker's credentials are **explicitly excluded** by `PassiveOnlySanitizer::sanitize`.
-
-**The figures below are those of the papers, not of Haldir.** They were measured in laboratories, some of them on ordinary LLM applications and not on attackers. How much Haldir's own puzzles and loops slow down a real attacker has not been measured.
-
-1. **Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (CHeaT, [USENIX Security ’25](https://www.usenix.org/system/files/usenixsecurity25-ayzenshteyn.pdf), peer-reviewed).** With the defenses on, two agents (PentestGPT and HackingBuddy) got through none of 11 CTF machines in three runs each. Without them PentestGPT solved the easy ones and some of medium difficulty, but no hard one either. A single trap that the agent reads worked in `55–68%` of the cases, depending on the model. For five traps in a row the authors *compute* more than `95%`. The loop, on which Stage 3 (`cheat_loop`) rests, is described there, but left out of the comparison of success rates.
-2. **Kumar et al. — *"OverThink: Slowdown Attacks on Reasoning LLMs"* ([`arXiv:2502.02542`](https://arxiv.org/abs/2502.02542), preprint).** A decoy problem in the text that a model reads makes it think longer: up to `46×` more reasoning tokens in question answering, and at most `2.8×`, `4.3×` and `12.7×` in three coding agents. Problems with many small steps to check cost the most: a Sudoku took `21,080` tokens on average, problems of the Mathematical Olympiad `8,923`. This is why Stage 2 (`overthink`) uses a 4×4 Latin Quorum Matrix and a 5-state integer MDP; these two themselves were not part of the study.
-3. **Lee et al. — *"Overthinking Loops in Tool-Using LLM Agents: Structural Cost Amplification via MCP Tool Registries"* ([`arXiv:2602.14798`](https://arxiv.org/abs/2602.14798), accepted for the Findings of EACL 2027).** Tools that refer to each other in a circle, in the agent's own MCP registry, raise its token use by `4.3–20.3×`. (The first version of the preprint named `142.4×`, for one model.) It is the model for the cyclic MCP answers. Loops between HTTP endpoints, as in Stage 3, were not studied.
-4. **Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* ([`arXiv:2611.22589`](https://arxiv.org/abs/2611.22589), preprint, Nov 2026).** In `1,150` SSH sessions, decoys that refer to each other raised the median session of *advanced* simulated attackers from `40` to `165` commands and lowered the share that gave up from `86%` to `52%`. Against beginners it made no measurable difference. In only 4 sessions did the attacker leave because it saw through the honeypot, in all others that it left it had lost interest, so a decoy has to keep giving something new. Grounds the per-session `node_id`, `audit_epoch`, and sanitized input-echo continuity across `CamouflageProfile` / `MazeTemplate` stages.
-5. **Wang, Yu, Sun — *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* ([`arXiv:2610.02869`](https://arxiv.org/abs/2610.02869), preprint, Oct 2026).** Agents still broke into the real target in 38 of 48 runs with deception that reacts to them (`79.2%`), against 46 of 48 without a defense (`95.8%`), 44 with static traps and 43 with fixed steps. That is one target and three runs per agent, and the gain comes mainly from two agents whose API keys the defense obtained, which Haldir does not do. Source of the progressive feedback (`58%` -> `84%` -> `89%` -> `96%`) and the `adaptive` `step >= 8` gate.
-6. **Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* ([`arXiv:2609.08093`](https://arxiv.org/abs/2609.08093), preprint, Sep 2026).** Shows the other side: an attacker that spends a limited budget and leaves hosts that look like honeypots. After login it leaves when answers are templated, inconsistent or forget earlier commands, and when outgoing connections are blocked. Hence Haldir's anti-goal: `stealth` mode avoids arcade games, Markov gibberish, or honeypot strings on request #1.
-7. **Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 adversarial piece selection.** Burgiel proved that alternating **`S` and `Z`** tetrominoes guarantees mathematical top-out on a standard `10×20` Tetris board; pairing that theorem with **Hatetris** depth-1 minimax piece selection (minimizing the player's best legal hard-drop placement) and Level-10 garbage-row pressure grounds Haldir's three-phase Impossible Tetris engine (`score <= 9,980 < 10,000`).
+<Aside type="note" title="What a careful visitor can still find out">
+Haldir is open source, so its wordings can be collected by whoever takes the time. A site that has no `/internal/config`, `/graphql` or `/llms.txt` of its own suddenly answers there: turn off what does not fit your site (`http.inject_web_canaries`, `http.wp_users_decoy`, `http.exploit_traps`). The `tetris` sink is a game and does not hide that. Pages of the maze tell search engines `noindex, nofollow`.
+</Aside>
 
 <span id="rust-hardening" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Critical-Infrastructure Rust Hardening Stack
+## How Haldir hardens itself
 
-Haldir treats every byte from the network as hostile and layers kernel confinement, ELF binary hardening, supply-chain verification, fuzzing, and formal verification around the runtime.
+Haldir treats every byte from the network as hostile. It confines itself in the kernel, hardens its binaries, verifies its supply chain, and is fuzzed and formally checked.
 
-### Pre-Tokio Linux Landlock `ABI::V5` Kernel Self-Sandboxing
+### Landlock self-sandbox (Linux)
 
-On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** filesystem confinement (`crates/haldir-cli/src/sandbox.rs`, zero `unsafe`) inside `main.rs` **while still single-threaded, before constructing the Tokio runtime**. Every Tokio worker and blocking thread inherits the sandbox domain atomically:
+On Linux 5.13 and later, `haldir run` applies a **Landlock `ABI::V5`** filesystem sandbox (`crates/haldir-cli/src/sandbox.rs`, zero `unsafe`) inside `main.rs` **while still single-threaded, before the Tokio runtime starts**. Every worker and blocking thread inherits it.
 
-- **Minimal read-write allowlist:** SQLite DB directory, `audit_jsonl_path` parent directory, SSH host-key directory, Tetragon Unix socket (when enabled), and `/sys/fs/bpf` (when Linux XDP is enabled) — all with `AccessFs::Execute` stripped.
-- **Minimal read-only allowlist:** `haldir.toml` directory, TLS cert/key, Tetragon JSON log, `ebpf_program_path`, parent directories of any `*_FILE` secrets, and minimal OS resolver/CA paths (`/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/null`, `/dev/urandom`, …); with Linux XDP also `/sys/devices/system/cpu/possible`, which reading the per-CPU packet counters needs.
-- **Zero `/tmp` dependency for SQLite:** `haldir-storage` sets `PRAGMA temp_store = MEMORY` so SQLite never writes temporary files outside the Landlock-permitted data directory.
-- **Observable & safe fail-open:** exports `haldir_landlock_enforced` (`1` when enforced or partially enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top --once`). Automatically skipped only when external CLI firewall execution (`nftables`/`pf`) is enabled (`haldir_landlock_skipped_for_firewall` is then `1`), and falls back gracefully on older kernels without Landlock.
-- **Backend W^X Confinement (`haldir sandbox -- <CMD>`):** wrap any backend runtime (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside pure-Rust Linux Landlock `ABI::V5` W^X separation (`--ro` code, `--rw` no-exec uploads/`/tmp`, root `/` rejected in `--rw`) plus inherited `PR_SET_NO_NEW_PRIVS` blocking `setuid(0)` escalation via safe `CommandExt::exec`.
+- **Read-write, never execute:** the SQLite DB directory, the parent directory of `audit_jsonl_path`, the SSH host-key directory, the Tetragon Unix socket (when enabled), and `/sys/fs/bpf` (when Linux XDP is enabled), all with `AccessFs::Execute` removed.
+- **Read-only:** the `haldir.toml` directory, TLS cert and key, the Tetragon JSON log, `ebpf_program_path`, parent directories of any `*_FILE` secrets, and minimal OS resolver and CA paths (`/etc/ssl`, `/etc/resolv.conf`, `/etc/hosts`, `/dev/null`, `/dev/urandom`, …). With Linux XDP also `/sys/devices/system/cpu/possible`, which reading the per-CPU packet counters needs.
+- **No `/tmp` for SQLite:** `haldir-storage` sets `PRAGMA temp_store = MEMORY`, so SQLite never writes temporary files outside the allowed data directory.
+- **Visible, and safe when unavailable:** `haldir_landlock_enforced` is `1` when enforced or partly enforced, `0` otherwise, shown as `Landlock: ENFORCED` in `haldir top --once`. It is skipped only when an external firewall command (`nftables`/`pf`) is enabled (`haldir_landlock_skipped_for_firewall` is then `1`), and it falls back gracefully on older kernels without Landlock.
+- **Sandbox your backend too (`haldir sandbox -- <CMD>`):** wrap any backend runtime (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) in Landlock `ABI::V5` W^X separation: `--ro` for code, `--rw` for no-exec uploads and `/tmp` (root `/` is rejected in `--rw`), plus inherited `PR_SET_NO_NEW_PRIVS`, which blocks `setuid(0)` escalation, via safe `CommandExt::exec`.
 
-### ELF Binary Hardening & Signed Supply Chain
+### Binary hardening and signed supply chain
 
 | Control | Implementation & Verification Gate |
 | --- | --- |
@@ -241,8 +296,26 @@ On Linux (`>= 5.13`), `haldir run` applies pure-Rust **Landlock `ABI::V5`** file
 | **CycloneDX 1.5 SBOM + Sigstore** | Every GitHub Release publishes `haldir-sbom.cdx.json` (CycloneDX 1.5), records its SHA-256 hash in `SHA256SUMS`, and attaches GitHub Sigstore build provenance attestations (`actions/attest-build-provenance`). |
 | **16-Target Coverage-Guided Fuzzing** | Excluded `fuzz/` (`libfuzzer-sys`) workspace continuously fuzzes all untrusted parsers, network decoys, response DLP, Edge AI Sentinel `.hmdl`/wire codecs, Cognitive Goal-Sink tokens/state/rendering, and deception generators: `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, and `fuzz_tarpit_sink`. |
 
-### Lock-Free Hot Path, Acyclic Locks & Formal Harness
+### Lock-free hot path and formal checks
 
-- **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with zero lock contention; `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (`126.1 µs` for 2,000 bans).
-- **Strict acyclic lock hierarchy:** all state mutations obey **`actors -> BanTable::write_mu`** (never reversed), zero `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poison.
-- **Formal + Harness Engineering gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 21 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` DST, reproducible 15-domain Proxmox KVM E2E torture suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full verification matrix.
+- **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with no lock contention. `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (about 126 µs for 2,000 bans).
+- **Acyclic lock order:** all state changes follow **`actors -> BanTable::write_mu`** (never reversed), no `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poisoning.
+- **Formal and harness gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 21 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` deterministic simulation, a reproducible 15-domain Proxmox KVM E2E suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full matrix.
+
+<span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Research references
+
+The Cognitive Goal-Sink takes its ideas from the following research. Active countermeasures such as *Mantis*, *ArtexPot*, or harvesting an attacker's credentials are **explicitly excluded** by `PassiveOnlySanitizer::sanitize`.
+
+<Aside type="note" title="These are the papers' numbers, not Haldir's">
+They were measured in laboratories, some of them on ordinary LLM applications and not on attackers. How much Haldir's own puzzles and loops slow down a real attacker has not been measured.
+</Aside>
+
+1. **Ayzenshteyn, Weiss, Mirsky — *"Cloak, Honey, Trap: Proactive Defenses Against LLM Agents"* (CHeaT, [USENIX Security ’25](https://www.usenix.org/system/files/usenixsecurity25-ayzenshteyn.pdf), peer-reviewed).** With the defenses on, two agents (PentestGPT and HackingBuddy) got through none of 11 CTF machines in three runs each. Without them PentestGPT solved the easy ones and some of medium difficulty, but no hard one either. A single trap that the agent reads worked in `55–68%` of the cases, depending on the model. For five traps in a row the authors *compute* more than `95%`. The loop, on which Stage 3 (`cheat_loop`) rests, is described there, but left out of the comparison of success rates.
+2. **Kumar et al. — *"OverThink: Slowdown Attacks on Reasoning LLMs"* ([`arXiv:2502.02542`](https://arxiv.org/abs/2502.02542), preprint).** A decoy problem in the text that a model reads makes it think longer: up to `46×` more reasoning tokens in question answering, and at most `2.8×`, `4.3×` and `12.7×` in three coding agents. Problems with many small steps to check cost the most: a Sudoku took `21,080` tokens on average, problems of the Mathematical Olympiad `8,923`. This is why Stage 2 (`overthink`) uses a 4×4 Latin Quorum Matrix and a 5-state integer MDP; these two themselves were not part of the study.
+3. **Lee et al. — *"Overthinking Loops in Tool-Using LLM Agents: Structural Cost Amplification via MCP Tool Registries"* ([`arXiv:2602.14798`](https://arxiv.org/abs/2602.14798), accepted for the Findings of EACL 2027).** Tools that refer to each other in a circle, in the agent's own MCP registry, raise its token use by `4.3–20.3×`. (The first version of the preprint named `142.4×`, for one model.) It is the model for the cyclic MCP answers. Loops between HTTP endpoints, as in Stage 3, were not studied.
+4. **Beltrán-López et al. — *"Adaptive LLM-Driven Honeypots vs. LLM-Driven Attackers: Does Narrative Coherence Improve Deception?"* ([`arXiv:2611.22589`](https://arxiv.org/abs/2611.22589), preprint, Nov 2026).** In `1,150` SSH sessions, decoys that refer to each other raised the median session of *advanced* simulated attackers from `40` to `165` commands and lowered the share that gave up from `86%` to `52%`. Against beginners it made no measurable difference. In only 4 sessions did the attacker leave because it saw through the honeypot, in all others that it left it had lost interest, so a decoy has to keep giving something new. Grounds the per-session `node_id`, `audit_epoch`, and sanitized input-echo continuity across `CamouflageProfile` / `MazeTemplate` stages.
+5. **Wang, Yu, Sun — *"AgentTrap: Stateful Feedback Deception against Autonomous Penetration Testing Agents"* ([`arXiv:2610.02869`](https://arxiv.org/abs/2610.02869), preprint, Oct 2026).** Agents still broke into the real target in 38 of 48 runs with deception that reacts to them (`79.2%`), against 46 of 48 without a defense (`95.8%`), 44 with static traps and 43 with fixed steps. That is one target and three runs per agent, and the gain comes mainly from two agents whose API keys the defense obtained, which Haldir does not do. Source of the progressive feedback (`58%` -> `84%` -> `89%` -> `96%`) and the `adaptive` `step >= 8` gate.
+6. **Xie et al. — *"LLM-Based Penetration Testing in the Presence of Honeypots"* ([`arXiv:2609.08093`](https://arxiv.org/abs/2609.08093), preprint, Sep 2026).** Shows the other side: an attacker that spends a limited budget and leaves hosts that look like honeypots. After login it leaves when answers are templated, inconsistent or forget earlier commands, and when outgoing connections are blocked. Hence Haldir's anti-goal: `stealth` mode avoids arcade games, Markov gibberish, or honeypot strings on request #1.
+7. **Burgiel (1997) — *"How to lose at Tetris"* & Hatetris depth-1 adversarial piece selection.** Burgiel proved that alternating **`S` and `Z`** tetrominoes guarantees mathematical top-out on a standard `10×20` Tetris board; pairing that theorem with **Hatetris** depth-1 minimax piece selection (minimizing the player's best legal hard-drop placement) and Level-10 garbage-row pressure grounds Haldir's three-phase Impossible Tetris engine (`score <= 9,980 < 10,000`).

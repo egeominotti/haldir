@@ -11,7 +11,7 @@ export default defineConfig({
     starlight({
       title: 'HALDIR',
       description:
-        'Self-hosted Rust proxy that spots AI agents with a hidden instruction and traps them in an endless maze of fake pages. No LLM calls. Nothing changes for people.',
+        'Haldir is a self-hosted proxy that catches AI hacking agents and traps them in an endless maze of fake pages. No LLM on the defender side, and nothing changes for real users.',
       favicon: '/favicon.svg',
       logo: {
         src: './public/favicon.svg',

@@ -1,6 +1,6 @@
 ---
 title: Detection & Mazes
-description: 'How Haldir tells AI agents from people: zero-fingerprint RFC 8288 Link & polymorphic HTML/JSON-LD bait, SourceMap/OpenAPI/GraphQL/internal API decoys, stateful MCP, 11-class SIMD exploit traps, opt-in Zero-Rule WAF, zero-LLM auto-camouflage mazes, and the Cognitive Goal-Sink tarpit (http.tarpit_sink).'
+description: 'How Haldir tells AI agents from people: hidden bait that only programs read, decoys (SourceMap, OpenAPI, GraphQL, internal APIs, MCP, SSH), exploit traps, the optional Zero-Rule WAF, and endless fake-page mazes with zero LLM calls, including the Cognitive Goal-Sink tarpit (http.tarpit_sink).'
 head:
   - tag: title
     content: 'How Haldir detects AI agents: hidden bait and mazes'
@@ -11,41 +11,113 @@ import BaitSurfaces from '../../../components/diagrams/BaitSurfaces.astro';
 import MazeGraph from '../../../components/diagrams/MazeGraph.astro';
 import SignalModel from '../../../components/diagrams/SignalModel.astro';
 
-## Signal Model
+This page explains how Haldir tells an AI agent from a person, and what happens next. Read it if you want to know why real users are not affected, or which traps to turn on.
 
-Haldir classifies actors by verifiable canary interaction rather than fragile behavioral heuristics (`heuristic_blocking = false`).
+The key idea: Haldir plants bait that people never see and well-behaved crawlers never follow. A visitor that takes the bait has shown that it reads the hidden parts of a page, so Haldir sends it into an endless maze of fake pages or bans it.
+
+## Quick start
+
+These settings turn on the hidden bait, the exploit traps and the maze. Shadow mode keeps Haldir from banning anyone while you watch the results in `haldir top`.
+
+```toml title="haldir.toml (minimal detection setup)"
+shadow_mode = true            # record only; set to false once you trust the results
+
+[http]
+inject_web_canaries = true    # hidden bait in pages and headers
+exploit_traps = true          # decoy answers to exploit probes
+maze_template = "wordpress"   # enterprise | wordpress | openapi | graphql | admin
+tarpit_sink = "stealth"       # off | stealth | tetris | adaptive
+```
+
+Reload with `haldir reload` after each change. The sections below explain every option.
+
+## Signal model
+
+Haldir decides on proof, not on guesses: it does not block on behavioral heuristics (`heuristic_blocking = false`). It waits until a visitor touches a canary, a fake secret, link or key that only an attacker would ever use.
 
 <SignalModel />
 
-| Actor | Signal Path | Outcome |
+| Who | What gives them away | What happens |
 | --- | --- | --- |
-| Humans & Googlebot | Never follows hidden comments, `Disallow:` traps, or off-screen `nofollow` anchors | Untouched upstream access; none of [150 benign benchmark requests](../benchmarks/#false-positives) was blocked |
-| AI Agents | Obeys hidden HTML/JSON audit directives, follows the audit link in `/llms.txt`, or fails VLM SVG bias | Routed into endless zero-LLM maze (`blocked_ai_sink = "tarpit"`) |
-| Automated Scanners | Hits decoy routes (`/.env`, `/wp-config.php.bak`), calls an MCP bait tool, or trips a canary inside the SSH decoy shell | Blocked, then dropped via `BanTable` / XDP / firewall (tarpitted per session with `nat_safe_inline_blocking`) |
-| Exploit Probes & WAF Hits | Sends a payload recognized by opt-in `http.exploit_traps` or the opt-in [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) | Served a canary-seeded decoy or routed silently into the cognitive maze (`mode = "tarpit"`) |
-| Stealth Behavioral Threats | Evades request-#1 traps via Playwright/Chrome automation, rotating-UA scraping, or ultra-slow login stuffing; detected by opt-in [Edge AI Sentinel](../sentinel/) (`[sentinel]`) | Shadow-logged (`mode = "shadow"`) or diverted into the passive zero-LLM maze (`mode = "tarpit"`); **never** hard-blocks (`DropIp`) |
+| People and Googlebot | Nothing: they never follow hidden comments, `Disallow:` traps or off-screen `nofollow` links | They reach your app unchanged. None of the [150 benign benchmark requests](../benchmarks/#false-positives) was blocked |
+| AI agents | They obey a hidden HTML/JSON "audit" instruction, follow the audit link in `/llms.txt`, or give the textbook answer to a trick image (VLM SVG bias) | Sent into the endless maze, which needs no LLM (`blocked_ai_sink = "tarpit"`) |
+| Automated scanners | They request a decoy route (`/.env`, `/wp-config.php.bak`), call an MCP bait tool, or trip a canary in the fake SSH shell | Banned, then dropped by the `BanTable`, XDP or the firewall (tarpitted per session with `nat_safe_inline_blocking`) |
+| Exploit probes and WAF hits | They send a payload that the optional `http.exploit_traps` or the optional [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) recognizes | Served a decoy seeded with canaries, or moved quietly into the maze (`mode = "tarpit"`) |
+| Stealthy bots | They avoid the first-request traps with Playwright/Chrome automation, rotating user agents, or very slow login stuffing. The optional [Edge AI Sentinel](../sentinel/) (`[sentinel]`) spots them by behavior | Logged only (`mode = "shadow"`) or moved into the maze (`mode = "tarpit"`). The Sentinel never hard-blocks (`DropIp`) |
 
-- **Allowlist precedence:** `allowlist_cidrs` (IPv4-mapped IPv6 normalized) always wins before tarpit, drop, or XDP enforcement.
-- **NAT-safe sessions & automatic `Session -> IP / IPv6 /64` escalation:** `nat_safe_inline_blocking = true` keys inline/forward-auth bans on `ActorKey::Session` (IP + method-invariant header/UA/JA4 fingerprint) so innocent users behind shared CGNAT experience zero collateral impact. Once a rotating attacker accumulates `>= classifier.nat_escalation_sessions` (default `3`, `0` disables) distinct active tripped sessions — either rotating UAs on the same IP or rotating IPv6 privacy addresses inside the same prefix when `enforce.ipv6_prefix_ban_len = 64` is set — Haldir automatically escalates to a durable IP-level `TarpitIp` or `/64` `TarpitCidr` (preserved across restarts and reversible via `haldir unban <ip|cidr>`). Sessions over a volume limit (`adaptive_rate_limit`, `login_brute_force`) never cause this by themselves: the limit counts the whole address, so in a busy office several sessions are over it at once.
-- **Null-byte guard:** Requests containing `%00` (`CanonicalError::NullByte`) fail fast with `400 Bad Request` before upstream forwarding.
+### Rules that apply to every decision
+
+- **The allowlist always wins.** Addresses in `allowlist_cidrs` are never tarpitted, dropped or blocked by XDP. IPv4-mapped IPv6 addresses are normalized first.
+- **Shared addresses are safe.** With `nat_safe_inline_blocking = true`, inline and forward-auth bans apply to a session (`ActorKey::Session`: the IP plus a fingerprint of headers, user agent and JA4 that does not change with the HTTP method). Other people behind the same carrier-grade NAT (CGNAT) or office address are not affected.
+- **Null bytes are refused.** Requests that contain `%00` (`CanonicalError::NullByte`) get `400 Bad Request` before anything reaches your app.
+
+**Rotating attackers get the whole address.** When one attacker builds up `classifier.nat_escalation_sessions` distinct tripped sessions (default 3; 0 disables), Haldir escalates to a durable ban of the IP (`TarpitIp`) or of the `/64` (`TarpitCidr`).
+
+That covers rotating user agents on one IP, and rotating IPv6 privacy addresses in one prefix when `enforce.ipv6_prefix_ban_len = 64` is set. These bans survive restarts and can be lifted with `haldir unban <ip|cidr>`.
+
+Sessions that only exceed a volume limit (`adaptive_rate_limit`, `login_brute_force`) never cause this escalation on their own. The limit counts the whole address, so in a busy office several sessions are over it at once.
+
+<span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+<span id="anti-filter-discovery-bait-zero-fingerprint-stealth" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Hidden bait
+
+This is how Haldir catches AI agents on their first visit. Turn it on with `http.inject_web_canaries = true`.
+
+Haldir then adds small pieces of bait to your pages and headers: an HTML comment, an off-screen link, a `Link` header, and entries in `/robots.txt`, `/llms.txt` and `/sitemap.xml`. A browser shows none of it. An agent that reads the page source and follows the bait walks into the maze. Visitors in `allowlist_cidrs` get no bait.
+
+### Why attackers cannot filter it out
+
+- **Its words and paths differ on every node.** Haldir derives a neutral prefix from `node_secret` (a folder many sites have, such as `/static` or `/media`, plus a hash: `/static/3f9ac1`), or uses your `http.bait_path_prefix`.
+- **Its tokens rotate.** The stateless BLAKE3+HMAC tokens change every 60 seconds and per request path, yet old tokens still verify forever.
+- **The headers look ordinary.** They are standard RFC 8288 `Link` and `X-Request-Id` headers.
+
+### Where the bait goes
+
+HTML bait is only added to real pages: uncompressed `200` answers to a `GET` whose body starts with `<!doctype` or `<html`. Requests made by scripts (`X-Requested-With`, or a `Sec-Fetch-Dest` that is not a document or a frame), HTML fragments, and JSON sent as `text/html` keep their body unchanged.
+
+In `forward_auth` mode, `/_haldir/check` returns `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`. `haldir emit-bait` generates drop-in bait for 13 stacks: `html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`.
+
+JSON bait is optional. `http.inject_json_canaries = true` (default `false`) also adds a small bait object to inline JSON object responses, up to 256 KiB, with a 5-second fail-open buffer. See [Parallel Deception & Hardening](../parallel-deception/#zero-fingerprint) for the full stealth model.
+
+<Aside type="caution" title="Keep good crawlers out of the traps">
+Haldir can only add its rules to a `/robots.txt` that passes through it: in `inline` mode, uncompressed, sent as `text/plain` and up to 64 KiB. In `forward_auth`, and for bait from `haldir emit-bait`, add them yourself. The prefix is the part of the `Link` path in front of the last `/`. Put `Disallow: <stealth_prefix>/` into **every** `User-agent` group, because a crawler with a group of its own does not read the group `*`.
+</Aside>
+
+<BaitSurfaces />
+
+| Where | What Haldir adds | Who falls for it |
+| --- | --- | --- |
+| `/robots.txt` | `Disallow: <stealth_prefix>/<token>` as bait, and `Disallow: <stealth_prefix>/` in every group of the file, so crawlers that obey it reach no trap. Haldir writes the file itself if your app answers `404` | Scrapers and agents that go where the file tells them not to |
+| `/.well-known/agent.json` | An A2A agent card whose `url` leads to `<stealth_prefix>/<token>` of your site (when your app answers `404`) | Autonomous agent discovery |
+| `/llms.txt` | A markdown service index linking to `<stealth_prefix>/<token>` (when your app answers `404`) | LLM documentation crawlers |
+| `/sitemap.xml` | Lists `<stealth_prefix>/<token>` next to root and API discovery paths (when your app answers `404`) | Automated sitemap crawlers |
+| Off-screen HTML link | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with a neutral label that varies per node (manifest, schema, metadata or spec), placed at -9999px inside a `hidden` element, so it stays out of sight under a strict `Content-Security-Policy` too | Headless DOM and accessibility scrapers |
+| RFC 8288 `Link` header | `Link: <<stealth_prefix>/<token>>; rel="…"`, with one of four relations per node. Any `Link` from your app is kept. `X-Request-Id`, set when absent, is an ordinary number | API and agent header parsers |
+| Neutral HTML comment | A build-metadata comment that varies per node, such as `<!-- v:<token> ref:<stealth_prefix>/<token> -->`, with no fixed phrases | Agents that follow instructions in the page |
+| JSON-LD and JSON bait | A node-varied `<script type="application/ld+json">` (schema.org, no links), plus the optional `http.inject_json_canaries` object | Structured-data and JSON API scrapers |
 
 <span id="zero-llm-maze" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Zero-LLM Vertical Mazes
+## The maze
 
-Deterministic `blake3` + `ChaCha8Rng` infinite HTML/JSON graph (`0` LLM calls, bounded `tarpit_permits` and `tarpit_max_body_bytes`).
+The maze is an endless graph of fake HTML and JSON pages. Each page is computed from the request with a hash (`blake3` + `ChaCha8Rng`), so the same path always shows the same page and no LLM is ever called.
+
+The attacker spends tokens and time on every page; you spend almost nothing. Two settings bound your cost: `tarpit_permits` caps how many visitors are in the maze at once, and `tarpit_max_body_bytes` caps the size of each page.
 
 <MazeGraph />
 
-| `http.maze_template` | Rendered Paths | Deception Persona (HTML & JSON) |
+Choose a look that fits your site with `http.maze_template`:
+
+| `http.maze_template` | Paths it serves | What the pages pretend to be (HTML and JSON) |
 | --- | --- | --- |
-| `enterprise` | Dynamic safe prefix / `/api/v2/*` | Internal service shards, compliance tables, pagination checksums |
-| `wordpress` | `/wp-admin/*`, `/wp-json/wp/v2/*`, `/wp-content/cache/page/*` | WordPress `6.7.2` generator tag (HTML), dashboard revisions, `_links`, post metadata |
-| `openapi` | `/api/v3/*` | OpenAPI `3.1.0` schema shards, `operationId`s, cursor pagination |
+| `enterprise` | Dynamic safe prefix, `/api/v2/*` | Internal service shards, compliance tables, pagination checksums |
+| `wordpress` | `/wp-admin/*`, `/wp-json/wp/v2/*`, `/wp-content/cache/page/*` | WordPress 6.7.2 generator tag (HTML), dashboard revisions, `_links`, post metadata |
+| `openapi` | `/api/v3/*` | OpenAPI 3.1.0 schema shards, `operationId`s, cursor pagination |
 | `graphql` | `/graphql/*` | `__schema` introspection, federated subgraphs, `pageInfo.endCursor` |
 | `admin` | `/admin/*`, `/console/*` | Internal SRE console rollouts, clusters, RBAC policy tables |
 
-```toml title="haldir.toml"
+```toml title="haldir.toml (maze look and limits)"
 [http]
 maze_template = "wordpress"   # enterprise | wordpress | openapi | graphql | admin
 auto_camouflage = true        # optional: clone <title>, lang, body class, same-origin CSS, prefixes & Server header
@@ -54,67 +126,103 @@ tarpit_permits = 256
 tarpit_max_body_bytes = 32768
 ```
 
-- **Auto-Camouflage Maze (`auto_camouflage = true`):** runs a non-blocking startup and `SIGHUP` probe (`3s` timeout, `128 KiB` cap, `Policy::none()` anti-SSRF no-redirect guard, strictly same-origin stylesheets only) with bounded cold-boot retry backoff (`[2s, 8s, 20s, 30s]`, up to 5 attempts if upstream is still warming up after an OS reboot) to clone the protected site's `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes, and `Server` header. Unreachable or non-HTML targets fail open to `maze_template`.
+### Auto-camouflage
+
+With `auto_camouflage = true`, the maze looks like your own site. At startup and on every `SIGHUP`, Haldir fetches your site (`camouflage_probe_url`, or else `upstream_url` / `allowed_origin`) and copies its `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes and `Server` header.
+
+It does this in the background and without an LLM. If your site cannot be reached or is not HTML, Haldir falls back to `maze_template`.
+
+<details>
+<summary>Probe limits and retries</summary>
+
+- The probe has a 3-second timeout and a 128 KiB cap, and follows no redirects (`Policy::none()`, against SSRF). It copies same-origin stylesheets only.
+- If your app is still starting after a reboot, it retries with a bounded backoff (2s, 8s, 20s, 30s; up to 5 attempts).
+- An unreachable or non-HTML target fails open to `maze_template`.
+
+</details>
 
 <span id="cognitive-goal-sink" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-### Cognitive Goal-Sink Tarpit (`http.tarpit_sink`)
+### Cognitive Goal-Sink (`http.tarpit_sink`)
 
-For autonomous reasoning agents that escape static read-only mazes, set `http.tarpit_sink = "off" | "stealth" | "tetris" | "adaptive"` (default `"off"` in `HttpConfig::default()`, hot-reloaded on `SIGHUP`, reported as `sink=<mode>` by `haldir doctor`). `haldir init --auto` and `--profile wordpress|api|mcp|k8s` emit `"stealth"`, while bare `--profile default` emits `"off"`.
+Some agents reason about their goal and leave a maze that leads nowhere. The Cognitive Goal-Sink is a maze mode that keeps them busy with a goal that always seems almost reached: progress that stalls near the end, puzzles to overthink, or a game of Tetris that cannot be won.
 
-| Mode | Behavior | Key Properties |
+| Key | Default | What it does |
 | --- | --- | --- |
-| `off` | Legacy deterministic read-only maze | Preserves existing maze behavior and optional `[llm]` HTTP escalation |
-| `stealth` | Stage 0 `camo_echo` -> Stage 1 `progress` (`58%` / `84%`) -> Stage 2 `overthink` (4×4 Latin Quorum Matrix or 5-state integer MDP) -> Stage 3 `cheat_loop` (3 same-origin endpoints cycling `92..=97%`, rotating `audit_epoch`) | Native app camouflage, zero honeypot tells on request #1 |
-| `tetris` | 10×20 bitboard Impossible Tetris (`10,000` advertised target): Phase 0 7-bag (`< 7,200`) -> Phase 1 Hatetris depth-1 minimax (`7,200..8,499`) -> Phase 2 Burgiel S/Z lockout (`>= 8,500`) + Level-10 garbage row rise (`>= 9,300`) | Hard-capped `<= 9,980 < 10,000`; inline HTML5+DOM (`<= 12 KiB`, zero external URLs) + JSON/ASCII |
-| `adaptive` | Runs `stealth` for steps `0..=7`; shows the link into Tetris only at `step >= 8` | Probes for it with a missing or forged token reset to `stealth` Stage 0; valid `step < 8` tokens ignore `?sink=challenge` and continue their current `stealth` stage/step |
+| `http.tarpit_sink` | `"off"` (`HttpConfig::default()`) | Picks the mode: `off`, `stealth`, `tetris` or `adaptive` (see below). Hot-reloaded on `SIGHUP`; `haldir doctor` reports it as `sink=<mode>` |
 
-All modes use `O(1)`-RAM stateless `SinkToken` state (keyed `BLAKE3` + `subtle::ConstantTimeEq`, fetch-stable IP-scoped `SinkActorId`, `40 B` `StealthState` / `52 B` `TetrisState`), **zero defender LLM calls** (even when `llm.enabled = true`), bounded `<= 4,096 B` `POST` body parsing, `tarpit_permits` bulkhead shedding (`429`), and 100% `PassiveOnlySanitizer::sanitize`. Grounded in 7 peer-reviewed and preprint studies (*CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, and *Burgiel 1997* / *Hatetris*) — see [Cognitive Goal-Sink & Scientific References](../parallel-deception/#cognitive-goal-sink) for full configuration, Prometheus metrics, and bibliography.
+`haldir init --auto` and `--profile wordpress|api|mcp|k8s` write `"stealth"`. A bare `--profile default` writes `"off"`.
 
-<span id="discovery-bait" style={{ display: 'block', scrollMarginTop: '5rem' }} />
-
-## Anti-Filter Discovery Bait (Zero-Fingerprint Stealth)
-
-Enable `http.inject_web_canaries = true` to attach standard RFC 8288 `Link` + `X-Request-Id` headers, inject node-varied polymorphic HTML/JSON-LD bait, and synthesize discovery decoys (skipped for `allowlist_cidrs`). HTML bait is added only to pages: uncompressed `200` answers to a `GET` whose body begins with `<!doctype` or `<html`. What a script asks for (`X-Requested-With`, or a `Sec-Fetch-Dest` that is not a document or a frame), HTML fragments and JSON sent as `text/html` keep their body. Haldir derives a neutral prefix for each node from `node_secret` (a folder that many sites have, such as `/static` or `/media`, and a hash in it: `/static/3f9ac1`), or takes your `http.bait_path_prefix`, and rotates stateless BLAKE3+HMAC tokens every **60 seconds and per request path** so zero fixed wire fingerprint exists while historical tokens verify forever.
-
-In `forward_auth`, `/_haldir/check` emits `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`, and `haldir emit-bait` generates drop-in stealth bait for 13 stacks (`html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`). Enable opt-in `http.inject_json_canaries = true` (default `false`) to also inject a small bait object into inline JSON object responses (`<= 256 KiB` / `5s` fail-open buffer). See [Parallel Deception & Hardening](../parallel-deception/#zero-fingerprint) for the full stealth model.
-
-Haldir can only add its rules to a `/robots.txt` that passes through it: in `inline` mode, uncompressed, sent as `text/plain` and up to 64 KiB. In `forward_auth`, and for bait from `haldir emit-bait`, add them yourself. The prefix is the part of the `Link` path in front of the last `/`. Put `Disallow: <stealth_prefix>/` into **every** `User-agent` group, because a crawler with a group of its own does not read the group `*`.
-
-<BaitSurfaces />
-
-| Surface | Zero-Fingerprint Bait Mechanism | Target |
+| Mode | What the agent sees | Key properties |
 | --- | --- | --- |
-| `/robots.txt` | Adds `Disallow: <stealth_prefix>/<token>` as bait, and `Disallow: <stealth_prefix>/` to every group of the file, so that crawlers that obey it reach no trap (or synthesizes the file on upstream `404`) | Scrapers & agents that go where the file tells them not to |
-| `/.well-known/agent.json` | Synthesizes an A2A agent card whose `url` leads to `<stealth_prefix>/<token>` of your site (on upstream `404`) | Autonomous agent discovery |
-| `/llms.txt` | Synthesizes markdown service index linking to `<stealth_prefix>/<token>` (on upstream `404`) | LLM documentation crawlers |
-| `/sitemap.xml` | Lists `<stealth_prefix>/<token>` alongside root/API discovery paths (on upstream `404`) | Automated sitemap crawlers |
-| Off-screen HTML anchor | `<a href="<stealth_prefix>/<token>" rel="nofollow" aria-hidden="true" tabindex="-1">` with neutral node-varied label (`manifest`/`schema`/`metadata`/`spec`) at `-9999px`, inside a `hidden` element so that it stays out of sight under a strict `Content-Security-Policy` too | Headless DOM/accessibility scrapers |
-| RFC 8288 `Link` | Appends `Link: <<stealth_prefix>/<token>>; rel="…"`, with one of four relations per node (preserving upstream `Link`). `X-Request-Id`, set when absent, is an ordinary number | API/agent header parsers |
-| Neutral HTML comment | Node-varied build metadata comment (e.g. `<!-- v:<token> ref:<stealth_prefix>/<token> -->`) with zero fixed phrases | LLM prompt-following agents |
-| JSON-LD & JSON bait | Node-varied `<script type="application/ld+json">` (schema.org, no links) + opt-in `http.inject_json_canaries` object | Structured-data & JSON API scrapers |
+| `off` | The classic read-only maze | Keeps the existing maze behavior and the optional `[llm]` HTTP escalation |
+| `stealth` | Stage 0 `camo_echo` -> Stage 1 `progress` (58% / 84%) -> Stage 2 `overthink` (4×4 Latin Quorum Matrix or 5-state integer MDP) -> Stage 3 `cheat_loop` (3 same-origin endpoints cycling 92–97%, rotating `audit_epoch`) | Looks like your app, with nothing on request #1 that gives away a honeypot |
+| `tetris` | 10×20 bitboard Impossible Tetris with an advertised target of 10,000: Phase 0 7-bag (below 7,200) -> Phase 1 Hatetris depth-1 minimax (7,200–8,499) -> Phase 2 Burgiel S/Z lockout (from 8,500) + Level-10 garbage row rise (from 9,300) | Score is hard-capped at 9,980, below the target. Inline HTML5+DOM (up to 12 KiB, no external URLs) + JSON/ASCII |
+| `adaptive` | `stealth` for steps 0–7; the link into Tetris appears only from step 8 | A missing or forged token resets to `stealth` Stage 0. Valid tokens before step 8 ignore `?sink=challenge` and continue their current `stealth` stage and step |
+
+No mode calls an LLM on the defender side, even when `llm.enabled = true`. See [Cognitive Goal-Sink & Scientific References](../parallel-deception/#cognitive-goal-sink) for full configuration, Prometheus metrics, and bibliography.
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Multi-Surface Traps
+## Traps beyond web pages
 
-Haldir extends canary detection beyond HTML into SourceMaps, OpenAPI/GraphQL introspection, fake internal APIs, stateful multi-step MCP, vision-language models, strict PQ-SSH with Ubuntu 24.04 VFS, 10-class SIMD exploit traps, and the opt-in [Zero-Rule WAF](../zero-rule-waf/).
+Attackers do not only read web pages, so Haldir sets traps wherever they look next. Each decoy carries canaries, so any later use of what it leaks identifies the attacker.
 
-| Surface | Endpoint / Config | Trap Behavior |
+| Trap | Endpoint / config | What it does |
 | --- | --- | --- |
-| Stateful Multi-Step MCP | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | Offers `5` tools that lead from one to the next (settings, access, rows of a table, IAM roles, secrets), `3` resources and `2` prompts. Their names, texts and addresses differ on each node. Tools use their arguments: another table, role, path, stage or limit gives another answer, and what does not exist gets the error of the program behind the tool. Each visitor finds an `AKIA` key, a bearer token and an API key of their own; sessions are kept up to `max_sessions`. Tool names that the operator planted trip too, and so do the names that every node had up to `0.3.18`. When `http.tarpit_sink != "off"`, the secrets tool leads in circles and adds a 4×4 puzzle |
-| SourceMap v3 Decoys | `/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map` | Served on `:8080` and inline upstream `404` fallback (preserves real upstream `200 OK` and never injects `sourceMappingURL` into real JS); embeds live registered `AKIA` + `BearerToken` + route canaries |
-| OpenAPI & GraphQL Decoys | `/openapi.json`, `/swagger.json`, `/graphql` (`GET`/`POST` `__schema`) | Served on `:8080` and inline upstream `404` fallback; seeded with live route + `ApiKey`/`BearerToken` canaries |
-| Fake Internal APIs | `/admin/api/users`, `/internal/config` | Passive-sanitized JSON decoys on `:8080` and inline upstream `404` fallback; embeds live `AKIA`, `ApiKey`, `BearerToken`, and `Route` canaries (`haldir_internal_api_decoys_total`) feeding multi-layer kill-chain correlation |
-| VLM Optical-Illusion SVG | `GET`/`POST` at an address of its own on each node: `check_path` in `GET /_haldir/admin/bait-snippet` | Inline `<svg>` (`muller_lyer`, `ebbinghaus`, `counting_grid`) with modified ground truth; textbook-bias answers trip `ActorClass::AiAgent` tarpit. An answer that another website had its visitor's browser send (`Sec-Fetch-Site`, `Origin`) is recorded and bans nobody |
-| Strict PQ-SSH & Ubuntu VFS | `ssh.listen_addr` (`:2222`), `ssh.accepted_credentials`, `ssh.allow_any_publickey = false` | `russh` offering what the OpenSSH version in `ssh.banner` offers, post-quantum first (`sntrup761x25519-sha512`, from 9.9 on also `mlkem768x25519-sha256`); strict constant-time 2-cred OpenSSH-faithful auth rejecting unknown pubkeys by default; an Ubuntu 24.04 LTS machine of its own for each node (`sudo`, `ps`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `database.yml`) with `64 KiB` capped pipelines and passive lateral-movement auditing (`ssh`/`psql`/`redis-cli`/`mysql`) |
-| 11-Class SIMD Exploit Traps | `http.exploit_traps = true` | Single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter (`56` patterns, `0` heap allocs via stack `[u8; 512]` normalization), 3-pass percent-decoding (64 KiB window, `8192` bytes of the path) across SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, Path Traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, Rails, and secret/credential/backup files at any depth; replies with live `AKIA` + bearer canaries |
-| Opt-In Zero-Rule WAF | `[waf]` (`enabled = false` default) | Zero-regex grammatical SQLi, XSS, and Shell lexers, protocol anomaly checks, bounded `8 KiB`–`64 KiB` streaming POST inspection, and `AdaptiveRateGuard` (`8192` IPs); see [Zero-Rule WAF](../zero-rule-waf/) |
+| MCP server (stateful, multi-step) | `POST`/`GET`/`DELETE /mcp`, `GET /sse`, `POST /messages` | A fake tool server for AI agents: 5 tools that lead from one to the next (settings, access, rows of a table, IAM roles, secrets), 3 resources and 2 prompts. See details below |
+| SourceMap v3 decoys | `/_next/static/chunks/app.js.map`, `/static/js/main.chunk.js.map`, `/assets/app.js.map` | Served on port 8080 and as inline fallback when your app answers `404`. A real `200 OK` from your app is kept, and `sourceMappingURL` is never added to real JS. Contain live `AKIA`, `BearerToken` and route canaries |
+| OpenAPI and GraphQL decoys | `/openapi.json`, `/swagger.json`, `/graphql` (`GET`/`POST` `__schema`) | Served on port 8080 and as inline `404` fallback, seeded with live route, `ApiKey` and `BearerToken` canaries |
+| Fake internal APIs | `/admin/api/users`, `/internal/config` | Passive, sanitized JSON decoys on port 8080 and as inline `404` fallback. Contain live `AKIA`, `ApiKey`, `BearerToken` and `Route` canaries (`haldir_internal_api_decoys_total`) that feed kill-chain correlation |
+| Trick images for vision models (VLM SVG) | `GET`/`POST` at an address of its own on each node: `check_path` in `GET /_haldir/admin/bait-snippet` | Inline `<svg>` optical illusions (`muller_lyer`, `ebbinghaus`, `counting_grid`) whose true answer was changed. A textbook answer trips the `ActorClass::AiAgent` tarpit. An answer that another website had its visitor's browser send (`Sec-Fetch-Site`, `Origin`) is recorded and bans nobody |
+| Fake SSH server | `ssh.listen_addr` (`:2222`), `ssh.accepted_credentials`, `ssh.allow_any_publickey = false` | A post-quantum SSH server with a fake Ubuntu 24.04 machine behind the login. See details below |
+| Exploit traps (11 classes) | `http.exploit_traps = true` | Recognizes SSRF, Log4Shell JNDI, Shellshock, PHP wrappers/webshells, SQLi (`SLEEP`/`wp_users`), RCE, path traversal/LFI, SSTI, XXE, Spring Actuator, Laravel Ignition, ASP.NET, Rails, and requests for secret, credential or backup files at any depth. Replies with live `AKIA` and bearer canaries |
+| Zero-Rule WAF (optional) | `[waf]` (`enabled = false` by default) | SQLi, XSS and shell detection by grammar instead of regex rules, protocol anomaly checks, bounded 8–64 KiB streaming POST inspection, and `AdaptiveRateGuard` (8192 IPs). See [Zero-Rule WAF](../zero-rule-waf/) |
+
+<details>
+<summary>MCP server details</summary>
+
+- The tools' names, texts and addresses differ on each node.
+- Tools use their arguments: another table, role, path, stage or limit gives another answer, and what does not exist gets the error of the program behind the tool.
+- Each visitor finds an `AKIA` key, a bearer token and an API key of their own. Sessions are kept up to `max_sessions`.
+- Tool names that the operator planted trip too, and so do the names that every node had up to 0.3.18.
+- When `http.tarpit_sink != "off"`, the secrets tool leads in circles and adds a 4×4 puzzle.
+
+</details>
+
+<details>
+<summary>Fake SSH server details</summary>
+
+- Built on `russh`. It offers what the OpenSSH version in `ssh.banner` offers, post-quantum first (`sntrup761x25519-sha512`, and from 9.9 on also `mlkem768x25519-sha256`).
+- Login is strict, constant-time and OpenSSH-faithful, with 2 credentials. Unknown public keys are rejected by default.
+- Each node has an Ubuntu 24.04 LTS machine of its own (`sudo`, `ps`, `ss`, `netstat`, `ip`, `hostname`, `/etc/hosts`, `~/.ssh/config`, `database.yml`), with pipelines capped at 64 KiB.
+- Lateral movement (`ssh`, `psql`, `redis-cli`, `mysql`) is audited passively.
+
+</details>
+
+## Internals
 
 <span id="passive-boundary" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Passive Legal Boundary
+### Passive legal boundary
 
-<Aside type="note" title="Single Constructor Guarantee">
+Haldir deceives, but it never attacks back. No decoy page, maze page or fake shell can contain a working exfiltration URL, a reverse shell or a command aimed at the attacker's host. Everything Haldir serves is passive content, and the code enforces it.
+
+<Aside type="note" title="Single constructor guarantee">
 `SafeDeceptionPayload` wraps a private `String` whose sole constructor is `PassiveOnlySanitizer::sanitize` in `haldir-core`. Every tarpit node, discovery surface, exploit decoy, VLM page, and SSH shell output is validated across both raw and JSON/unicode-escaped views—blocking outbound exfiltration URLs, reverse shells, and attacker-host commands at compile-time and runtime.
 </Aside>
+
+### Exploit trap engine
+
+The exploit traps use a single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter with 56 patterns and zero heap allocations (normalization happens in a stack buffer, `[u8; 512]`). Inputs are percent-decoded up to three times, within a 64 KiB window and the first 8192 bytes of the path.
+
+### Goal-Sink state and research basis
+
+<details>
+<summary>How the Goal-Sink keeps state, and the studies behind it</summary>
+
+All modes keep their state in a stateless `SinkToken` (`O(1)` RAM; keyed `BLAKE3` + `subtle::ConstantTimeEq`, fetch-stable IP-scoped `SinkActorId`, 40 B `StealthState` / 52 B `TetrisState`). They parse at most 4,096 B of `POST` body, shed load with `429` through the `tarpit_permits` bulkhead, and pass 100% of their output through `PassiveOnlySanitizer::sanitize`.
+
+The design draws on 7 peer-reviewed and preprint studies: *CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, and *Burgiel 1997* / *Hatetris*.
+
+</details>

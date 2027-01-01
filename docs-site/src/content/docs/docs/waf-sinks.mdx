@@ -1,21 +1,56 @@
 ---
 title: WAF Bridge & Sinks
-description: Turn Coraza, ModSecurity and Cloudflare WAF alerts into tarpits or drops, pair with Haldir's built-in opt-in Zero-Rule WAF and 11-class SIMD exploit traps, enforce with Linux XDP/Tetragon/sinks, and stream flat NDJSON SIEM logs.
+description: Trap what your existing WAF finds, answer exploit probes with decoys, enforce bans in the kernel, the firewall, Cloudflare, CrowdSec and across nodes, and stream flat NDJSON logs to your SIEM.
 head:
   - tag: title
     content: 'Haldir WAF bridge, exploit traps, XDP and ban sinks'
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Tabs, TabItem, Aside, Steps } from '@astrojs/starlight/components';
 import EnforcementLayers from '../../../components/diagrams/EnforcementLayers.astro';
 import OutboxSinks from '../../../components/diagrams/OutboxSinks.astro';
 import WafBridge from '../../../components/diagrams/WafBridge.astro';
 
+This page covers how Haldir works with the rest of your stack: it takes alerts in from other tools, and it pushes bans out to them. Every feature here is optional and does nothing until you configure it.
+
+| Feature | What it does for you | How to turn it on |
+| --- | --- | --- |
+| [WAF bridge](#waf-bridge) | Your existing WAF (Coraza, ModSecurity, Cloudflare) reports an attacker, and Haldir traps them in the maze (its endless graph of fake pages) instead of a `403`. | Send signed alerts to the admin listener. |
+| [Exploit traps](#exploit-traps) | Obvious exploit probes (Log4Shell, `/.env`, cloud metadata) get a convincing fake answer with canaries in it. | `http.exploit_traps = true` |
+| [Kernel and firewall bans](#xdp-tetragon) | Banned addresses are dropped by Linux XDP, nftables or pf before they reach any app. Tetragon reports file and process events from the kernel. | `[enforce]` and `[tetragon]` |
+| [Ban sinks](#outbox-sinks) | Bans are copied to Cloudflare Lists, CrowdSec, other Haldir nodes, and chat or SIEM webhooks. | `[enforce]` keys per sink |
+| [SIEM logging](#siem-logging) | One flat JSON line per event, ready for Vector, Fluent Bit, Filebeat or Promtail, with built-in rotation. | `[observability]` |
+
+Want detection inside Haldir with no external WAF at all? See the [Zero-Rule WAF](../zero-rule-waf/).
+
+## Quick start
+
+<Steps>
+
+1. **Answer exploit probes with decoys:**
+
+   ```toml title="haldir.toml (exploit traps)"
+   [http]
+   exploit_traps = true
+   ```
+
+2. **Write a flat JSON audit log** for your SIEM:
+
+   ```toml title="haldir.toml (JSON audit log)"
+   [observability]
+   log_format = "json"
+   audit_jsonl_path = "/var/lib/haldir/audit.jsonl"
+   ```
+
+3. **Reload** with `systemctl reload haldir`. To drop banned addresses at the kernel or at Cloudflare, add a sink from the sections below.
+
+</Steps>
+
 <span id="waf-bridge" />
 
-## Deceptive WAF Bridge
+## WAF bridge: trap what your WAF finds
 
-Forward high-confidence external WAF alerts to Haldir's control-plane listener to trap attackers silently instead of returning 403. (Want zero-ruleset syntactic SQLi/XSS/Shell detection directly inside Haldir with no external CRS? Enable the opt-in **[Zero-Rule WAF](../zero-rule-waf/)** under `[waf]`.)
+Forward high-confidence alerts from an external WAF to Haldir's admin listener. Haldir then traps the attacker silently instead of the WAF returning a `403`, which would tell the attacker what was caught.
 
 <WafBridge />
 
@@ -27,7 +62,7 @@ Forward high-confidence external WAF alerts to Haldir's control-plane listener t
 | Body Cap & Ack | `64 KiB` max (`413` above limit); returns `202 Accepted` JSON (`status`, `action`, `client_ip`) |
 | Metric | `haldir_waf_bridge_alerts_total{source,action}` (`action`: `tarpit`, `drop`, `audit_only`) |
 
-<Aside type="caution" title="Keep Control-Plane Admin Isolated">
+<Aside type="caution" title="Keep the admin listener private">
   Bind `admin_listen_addr` to loopback or a private management interface. Never expose `:9090` directly to clients.
 </Aside>
 
@@ -109,16 +144,20 @@ An event without a client address, such as a Cloudflare test message or an aggre
 
 <span id="exploit-traps" />
 
-## Opt-In Exploit Traps
+## Exploit traps: decoys for exploit probes
 
-Enable `http.exploit_traps` to serve canary-seeded passive decoys to unambiguous exploit probes as a defense-in-depth layer complementing patching and edge WAFs.
+With `http.exploit_traps` on, Haldir answers unambiguous exploit probes with a passive decoy: a fake but realistic response seeded with canaries (fake credentials that give the attacker away when used). It adds a layer on top of patching and edge WAFs; it does not replace them.
 
-```toml title="haldir.toml"
+```toml title="haldir.toml (exploit traps)"
 [http]
 exploit_traps = true
 ```
 
-Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`56` patterns `<= 64`, `0` heap allocations via stack `[u8; 512]` normalization, `417.8 ns/op` clean latency) across the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL`, and `X-Requested-With`, over the first 64 KiB of the URI and of each header (8 KiB of the path for file names) and 3 percent-decoding passes (`haldir_exploit_traps_total{kind}`).
+Each fake response carries a registered AWS-style `AKIA` key pair and a stateless bearer token, and passes `PassiveOnlySanitizer::sanitize`. If another address later replays a harvested `AKIA` key with AWS SigV4, it gets a `403` and Haldir emits `RevokeCredential`.
+
+### What is inspected
+
+A single-pass `aho-corasick` SIMD prefilter (AVX2/NEON `Teddy`, 56 patterns, no heap allocations, ~420 ns per clean request) scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL` and `X-Requested-With`. It reads the first 64 KiB of the URI and of each header (8 KiB of the path for file names), after up to 3 rounds of percent-decoding. Hits are counted in `haldir_exploit_traps_total{kind}`.
 
 | Metric `kind` | Probe Family | Passive `200 OK` Decoy |
 | --- | --- | --- |
@@ -134,35 +173,36 @@ Runs a single-pass `aho-corasick` AVX2/NEON `Teddy` SIMD prefilter (`56` pattern
 | `webshell_probe` | Known webshell and WP/framework recon paths: `/alfa.php`, `*.php.bak`, `/wp-content/debug.log`, `/wp-content/uploads/wc-logs/*`, `//wp-includes/wlwmanifest.xml` (with the doubled slash of scanners; pages of WordPress before 6.3 link to the file itself), Spring Actuator (`/actuator/env`, `logfile`, `heapdump`, `jolokia`), Laravel Ignition (`/_ignition/execute-solution`, `laravel.log`, `phpunit`), ASP.NET (`/elmah.axd`), Rails (`/rails/info/properties`). Scripts in static WordPress directories count too, except its own editor script `/wp-includes/js/tinymce/wp-tinymce.php` | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, JSON) |
 | `secret_file_probe` | Secret, credential, VCS, and backup files. At any depth: `.env` and its variants (`.env.aws`, `.env.production`, `.env~`), anything in `.git`, `.svn`, `.hg`, `.aws`, `.ssh`, `.kube`, `.docker`; `.npmrc`, `.htpasswd`, `.pgpass`, shell histories, `id_rsa`; editor and deployment credentials (`sftp-config.json`, `.vscode/sftp.json`, `.ftpconfig`, `.ftpquota`, `.idea/deployment.xml`); `*.sql` dumps, `wp-config.php.*` backups, `web.config`, `secrets.yaml`, `config.{yaml,yml,toml}` (except where browsers load it, see below). At the web root only: archives named entirely as a backup (`/backup.zip`, `/db_backup-2026-01-15.tgz`, `/public_html.zip`) | Format-faithful passive artifact decoy matching the requested extension/path (`text/plain`, YAML, TOML, XML) |
 
-Files that a site might publish on purpose are never trapped on one request: `.env.example`, `.gitignore`, `.htaccess`, `.DS_Store`, `*.bak`, other files in `.vscode/` and `.idea/`, `/admin/config.yml` and `config.{yml,yaml,toml}` directly in a directory named `assets`, `static`, `public`, `dist`, `cms`, `decap`, `decap-cms`, `netlify-cms` or `sveltia-cms` (pages such as those of Homer and of Decap CMS make the browser load it), `/www.zip`, `/server-status`, and backup archives outside the web root. With `[waf]` enabled they count toward [`waf.script_probe_threshold`](../zero-rule-waf/). Downloads such as `/downloads/backup-guide.zip`, everything ordinary under `/.well-known/`, and files shown by a code forge (`/owner/repo/blob/main/.env`) or synced through Nextcloud (`/remote.php/...`) are ignored.
+### What is never trapped on one request
+
+Files that a site might publish on purpose are never trapped on a single request: `.env.example`, `.gitignore`, `.htaccess`, `.DS_Store`, `*.bak`, other files in `.vscode/` and `.idea/`, `/www.zip`, `/server-status`, and backup archives outside the web root.
+
+The same goes for `/admin/config.yml`, and for `config.{yml,yaml,toml}` directly in a directory named `assets`, `static`, `public`, `dist`, `cms`, `decap`, `decap-cms`, `netlify-cms` or `sveltia-cms`: pages such as those of Homer and of Decap CMS make the browser load it. With `[waf]` enabled, all of these count toward [`waf.script_probe_threshold`](../zero-rule-waf/).
+
+Downloads such as `/downloads/backup-guide.zip`, everything ordinary under `/.well-known/`, files shown by a code forge (`/owner/repo/blob/main/.env`) and files synced through Nextcloud (`/remote.php/...`) are ignored.
 
 <Aside type="caution" title="New metric label for secret files">
   Up to v0.3.6, `/.git/config`, `/.env.production`, `*.sql`, and similar probes were reported as `webshell_probe`. They now use `secret_file_probe` in `haldir_exploit_traps_total{kind}` and in the audit reason (`exploit_trap:secret_file_probe`). Totals such as `sum(haldir_exploit_traps_total)` and the bundled alert rules are unaffected, and stored `webshell_probe` events stay readable. If a query of yours selects `kind="webshell_probe"`, change it to `kind=~"webshell_probe|secret_file_probe"` to keep the same coverage.
 </Aside>
 
-<Aside type="note" title="v0.3.5 Stack-Agnostic Artifact Decoys, Anti-Oracle Routing & IPv6 /128 Lock">
-  - **Format-faithful passive artifacts (`decoy_artifacts.rs`):** Runtime logs (`*.log`, `/actuator/logfile`, `wc-logs`) emit timestamped stack/worker traces; `/.git/config` emits INI config with **zero outbound URLs**; `/.aws/credentials`, `*.yaml`/`*.yml`/`*.toml`, `/actuator/env`, `/rails/info/properties`, and `/web.config` match their native formats; and `readme.txt`/`changelog.txt` emit modernized 2025–2026 metadata without `Build-Ref:` when routed through a trap (removed from global exploit traps to eliminate Automattic/Jetpack false positives). Every decoy flows through `PassiveOnlySanitizer::sanitize`.
-  - **Anti-oracle uniform Goal-Sink routing:** When `http.tarpit_sink != "off"`, already-tarpitted actors probing arbitrary nonexistent `/readme.txt` or `/changelog.txt` slugs receive the uniform Cognitive Goal-Sink instead of a synthesized `200 OK` plugin title, and REST user decoys use clean natural slugs (`"editorial"`, `"catalog"`) while preserving verifiable `/author/...` route canary links.
-  - **GET-navigable Goal-Sink & native IPv6 `/128` lock:** Cognitive Goal-Sink pages and JSON answers link to their next step, so GET-only AI agents advance straight into `OverThink` and Impossible Tetris. Under `nat_safe_inline_blocking = true`, a confirmed hard-canary hit from a native IPv6 address immediately locks that single `/128` (`TarpitIp`) against User-Agent rotation while keeping `/64` neighbors and IPv4 CGNAT sessions isolated below `nat_escalation_sessions`.
-</Aside>
+<details>
+<summary>Decoy formats, Goal-Sink routing and the IPv6 /128 lock (since v0.3.5)</summary>
 
-Every decoy passes `PassiveOnlySanitizer::sanitize` and embeds a registered `AKIA` keypair plus a stateless `BearerToken`. Cross-IP AWS SigV4 replays of harvested `AKIA` keys return `403` and emit `RevokeCredential`.
+- **Format-faithful passive artifacts (`decoy_artifacts.rs`):** runtime logs (`*.log`, `/actuator/logfile`, `wc-logs`) return timestamped stack and worker traces. `/.git/config` returns an INI config with **no outbound URLs**. `/.aws/credentials`, `*.yaml`/`*.yml`/`*.toml`, `/actuator/env`, `/rails/info/properties` and `/web.config` match their native formats. `readme.txt`/`changelog.txt` return modern 2025–2026 metadata without `Build-Ref:` when routed through a trap; they were removed from the global exploit traps to avoid Automattic/Jetpack false positives. Every decoy passes `PassiveOnlySanitizer::sanitize`.
+- **The same Goal-Sink page for every guess:** when `http.tarpit_sink != "off"`, actors already in the tarpit who probe made-up `/readme.txt` or `/changelog.txt` slugs get the same Cognitive Goal-Sink page instead of a synthesized `200 OK` plugin title, so their guesses reveal nothing. REST user decoys use natural slugs (`"editorial"`, `"catalog"`) and keep verifiable `/author/...` canary links.
+- **Goal-Sink pages are reachable by GET, and native IPv6 gets a `/128` lock:** Cognitive Goal-Sink pages and JSON answers link to their next step, so GET-only AI agents advance straight into `OverThink` and Impossible Tetris. Under `nat_safe_inline_blocking = true`, a confirmed hard-canary hit from a native IPv6 address immediately locks that single `/128` (`TarpitIp`) against User-Agent rotation, while `/64` neighbours and IPv4 CGNAT sessions stay isolated below `nat_escalation_sessions`.
+
+</details>
 
 <span id="xdp-tetragon" />
 
-## Linux XDP & Cilium Tetragon
+## Kernel and firewall bans
 
-Drop confirmed scanners in Linux kernel XDP and isolate Kubernetes pods via Cilium Tetragon canary events.
+Haldir can drop confirmed scanners before they reach any application: in the Linux kernel with XDP, or in the OS firewall. With Cilium Tetragon it also learns when a process on the host opens a canary file or starts a suspicious program, and can isolate that workload (for example a Kubernetes pod).
 
 <EnforcementLayers />
 
-| Layer | Mechanism | Safety Guarantee |
-| --- | --- | --- |
-| Linux XDP (`aya-ebpf`) | 1-click integrated multi-NIC XDP loader (`ebpf_program_path` + `ebpf_interfaces` / `ebpf_interface`, `DRV_MODE` with automatic `SKB_MODE` fallback; Linux 5.10 and later, tried on 5.10 and 6.12, x64 and ARM64; 4.19 refuses it; `haldir-ebpf.o` bundled in GitHub Releases + `SHA256SUMS` + Sigstore) pinning BTF maps at `/sys/fs/bpf/haldir` (`ALLOWLIST_V4`/`ALLOWLIST_V6` `LpmTrie`, exact `BLOCKLIST_V4`/`V6` `LruHashMap`, CIDR `BLOCKLIST_CIDR_V4`/`V6` `LpmTrie` supporting both `DropCidr` `XDP_DROP` and `TarpitCidr` `PASS_TO_TARPIT`, `PerCpuArray<XdpStats, 1>` packet telemetry exported as `haldir_xdp_packets_total`, 2-tag QinQ VLAN) | Kernel `LpmTrie` allowlists beat exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup & `SIGHUP` |
-| OS Firewall | `enforce.firewall_backend = "nftables" \| "pf"` with `firewall_dry_run` supporting both `DropIp` and `DropCidr` prefix bans (`TarpitIp`/`TarpitCidr` are never L3-dropped) | Allowlist CIDRs never dropped and hot-updated on `SIGHUP`. A prefix that contains an allowlisted address is left out here, and enforced by the ban table and XDP |
-| Cilium Tetragon | `haldir-tetragon` streams `unix:///var/run/tetragon/tetragon.sock` (or TCP) gRPC, tails JSONL (`json_log_path`), and ingests `process_lsm` & `kprobe` events; pair with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect` or `enforce` `SIGKILL` against 0-day RCE/fileless `execve`/`execveat`/OpenJDK `jspawnhelper`/privesc) | Matches `canary_path_prefixes`, `sigkill_policies`, and `detect_policies` with `(rule, hook, binary, pid, uid, target)` context, stores repeats of the same trip as one row plus counted summaries, emits `IsolateWorkload`/`DropIp` for the first two (only a forensic audit for `detect_policies`, and for a killed outgoing connection, whose destination is never banned), and feeds [Multi-Layer Kill-Chain Correlation](../parallel-deception/#parallel-deception) |
-
-```toml title="haldir.toml"
+```toml title="haldir.toml (XDP, firewall and Tetragon)"
 [enforce]
 firewall_backend = "nftables"   # "none" | "nftables" | "pf"
 firewall_dry_run = true         # commands are only logged; see below before you change it
@@ -183,26 +223,61 @@ sigkill_policies = ["haldir-canary-sigkill", "haldir-anti-rce-enforce"]
 detect_policies = ["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc", "haldir-planted-canaries"]
 ```
 
-With `firewall_backend = "nftables"` and `firewall_dry_run = false`, Haldir creates its own table `inet haldir` when it starts, with the sets, a chain on the `input` hook and the drop rules. It never touches other tables, and it does not start if this fails. It needs the `nft` program and `CAP_NET_ADMIN`: run the installer with `--systemd` again after changing the backend, and it adds a systemd drop-in for this backend only. Check with `sudo haldir doctor`. If you save your rules with `nft list ruleset`, leave the table `inet haldir` out of the file: each load would bring back the bans of that day, until Haldir puts it right about 10 seconds later. Traffic that the host forwards, such as to published container ports, does not pass the `input` hook, and traffic on the loopback interface is never dropped. Put your own address and your load balancers in `allowlist_cidrs` first: the firewall drops everything a banned address sends, not only its requests to Haldir.
+### Linux XDP
 
-With `firewall_backend = "pf"`, Haldir must run as root and adds addresses to the table `haldir_blocked`. Add the table and a rule that uses it to `pf.conf` yourself:
+XDP (`aya-ebpf`) drops packets from banned addresses in the network driver, before the kernel's network stack sees them.
+
+- **Setup:** set `ebpf_program_path` and `ebpf_interfaces` (or `ebpf_interface`) and Haldir loads the program itself, in `DRV_MODE` with automatic fallback to `SKB_MODE`, on several NICs at once. `haldir-ebpf.o` is bundled in GitHub Releases, with `SHA256SUMS` and Sigstore.
+- **Kernels:** Linux 5.10 and later, tried on 5.10 and 6.12, x64 and ARM64. 4.19 refuses it.
+- **Maps:** BTF maps are pinned at `/sys/fs/bpf/haldir`: `ALLOWLIST_V4`/`ALLOWLIST_V6` (`LpmTrie`), exact `BLOCKLIST_V4`/`V6` (`LruHashMap`), and CIDR `BLOCKLIST_CIDR_V4`/`V6` (`LpmTrie`), which support both `DropCidr` (`XDP_DROP`) and `TarpitCidr` (`PASS_TO_TARPIT`). Packet counters (`PerCpuArray<XdpStats, 1>`) are exported as `haldir_xdp_packets_total`. 2-tag QinQ VLANs are handled.
+- **Safety:** the allowlist always wins over exact and CIDR blocklists (`allowlist > exact PASS_TO_TARPIT > CIDR`), proven by 2 Kani harnesses and reconciled on startup and on `SIGHUP`.
+
+### OS firewall (nftables or pf)
+
+`enforce.firewall_backend = "nftables" | "pf"`, with `firewall_dry_run`, applies both `DropIp` and `DropCidr` prefix bans. `TarpitIp`/`TarpitCidr` are never dropped at this layer. Allowlisted ranges are never dropped and are updated on `SIGHUP`; a prefix that contains an allowlisted address is left out here and enforced by the ban table and XDP instead.
+
+<Aside type="caution" title="Allowlist yourself before you turn the firewall on">
+Put your own address and your load balancers in `allowlist_cidrs` first. The firewall drops everything a banned address sends, not only its requests to Haldir.
+</Aside>
+
+**nftables.** With `firewall_backend = "nftables"` and `firewall_dry_run = false`, Haldir creates its own table `inet haldir` at startup, with the sets, a chain on the `input` hook and the drop rules. It never touches other tables, and it does not start if this fails.
+
+- It needs the `nft` program and `CAP_NET_ADMIN`. Run the installer with `--systemd` again after changing the backend: it adds a systemd drop-in for this backend only. Check with `sudo haldir doctor`.
+- If you save your rules with `nft list ruleset`, leave the table `inet haldir` out of the file. Otherwise each load brings back the bans of that day, until Haldir puts it right about 10 seconds later.
+- Traffic that the host forwards, such as to published container ports, does not pass the `input` hook. Traffic on the loopback interface is never dropped.
+
+**pf.** With `firewall_backend = "pf"`, Haldir must run as root and adds addresses to the table `haldir_blocked`. Add the table and a rule that uses it to `pf.conf` yourself:
 
 ```text title="/etc/pf.conf"
 table <haldir_blocked> persist
 block drop in quick from <haldir_blocked>
 ```
 
-Keep the rule in the main rules, above any `pass ... quick`, and not inside an anchor. `haldir doctor` and the log warn when pf is switched off or has no such rule. A ban also ends the connections that the address already has open (`pfctl -k`), which pf would let go on. There is no release binary for FreeBSD: build it there with `cargo build --release --locked -p haldir-cli` (`pkg install rust cmake-core gmake llvm perl5`). For the same reason `haldir update` does not work there. pf remembers at most 100,000 connections by default and refuses new ones after that, so raise `set limit states` on a busy server. With `listen_addr = "[::]:8080"` only IPv6 visitors get in there, unless you set `sysctl net.inet6.ip6.v6only=0`. The queue for new visitors is `kern.ipc.somaxconn`, 128 by default. Tried on FreeBSD 14.5.
+- Keep the rule in the main rules, above any `pass ... quick`, and not inside an anchor. `haldir doctor` and the log warn when pf is switched off or has no such rule.
+- A ban also ends the connections that the address already has open (`pfctl -k`), which pf would otherwise let go on.
+- There is no release binary for FreeBSD. Build it there with `cargo build --release --locked -p haldir-cli` (`pkg install rust cmake-core gmake llvm perl5`). For the same reason `haldir update` does not work there.
+- pf remembers at most 100,000 connections by default and refuses new ones after that, so raise `set limit states` on a busy server.
+- With `listen_addr = "[::]:8080"` only IPv6 visitors get in, unless you set `sysctl net.inet6.ip6.v6only=0`. The queue for new visitors is `kern.ipc.somaxconn`, 128 by default. Tried on FreeBSD 14.5.
 
-Haldir removes an address from this table when its ban ends or is lifted, so it must be running then; what became due in the meantime is removed when it starts. Bans in force are put back into `nftables`, `pf` and XDP after each start, because a reboot empties them, and when a reload ends `shadow_mode`.
+**Both.** Haldir removes an address from the firewall when its ban ends or is lifted, so it must be running then; anything that became due in the meantime is removed when it starts. Bans in force are put back into nftables, pf and XDP after each start, because a reboot empties them, and when a reload ends `shadow_mode`.
 
-With `json_log_path`, start Haldir after Tetragon (`systemctl edit haldir`, with `[Unit]` and `After=tetragon.service`): the Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
+### Cilium Tetragon
+
+`haldir-tetragon` streams events from `unix:///var/run/tetragon/tetragon.sock` (or TCP) over gRPC, or tails the JSONL log (`json_log_path`), and ingests `process_lsm` and `kprobe` events. Pair it with `haldir canary plant`, `deploy/tetragon/haldir-kernel-deception.yaml`, and `haldir tetragon emit-rce-policy --auto-detect` (`detect`, or `enforce` with `SIGKILL` against 0-day RCE, fileless `execve`/`execveat`, OpenJDK `jspawnhelper` and privilege escalation).
+
+- **Matching:** events are matched against `canary_path_prefixes`, `sigkill_policies` and `detect_policies`, with `(rule, hook, binary, pid, uid, target)` context. Repeats of the same trip are stored as one row plus counted summaries.
+- **What it does:** a match in the first two emits `IsolateWorkload`/`DropIp`. `detect_policies`, and a killed outgoing connection, produce only a forensic audit record; the destination of a connection is never banned.
+- **Correlation:** events feed [multi-layer kill-chain correlation](../parallel-deception/#parallel-deception).
+- **Start order:** with `json_log_path`, start Haldir after Tetragon (`systemctl edit haldir`, with `[Unit]` and `After=tetragon.service`). The Landlock sandbox can only allow a log directory that exists. If it does not, Haldir warns and allows reading the directory above it instead.
 
 <span id="outbox-sinks" />
 
-## Outbox Enforcement Sinks
+## Ban sinks
 
-All enforcement commands persist atomically to SQLite WAL and deliver asynchronously with exponential backoff retries. A retry goes only to the sinks that have not accepted the command, and a ban that ended in the meantime is not delivered any more. `haldir unban` also removes the entries in Cloudflare and CrowdSec, and in the OS firewall and XDP. Webhook and alert receivers are not told about an unban, and peers only with `--cluster`.
+Sinks copy Haldir's bans to other systems. Every ban is first saved to SQLite, then delivered in the background with exponential backoff.
+
+- A retry goes only to the sinks that have not accepted the ban yet, and a ban that ended in the meantime is not delivered any more.
+- `haldir unban` also removes the entries in Cloudflare and CrowdSec, and in the OS firewall and XDP. Webhook and alert receivers are not told about an unban, and peers only with `--cluster`.
 
 <OutboxSinks />
 
@@ -210,9 +285,13 @@ All enforcement commands persist atomically to SQLite WAL and deliver asynchrono
   <TabItem label="Cloudflare Lists">
 Pushes confirmed `DropIp` addresses and `DropCidr` prefixes to `POST /accounts/{id}/rules/lists/{list_id}/items` after checking allowlists. List items have no expiry, so Haldir deletes them when the ban is lifted, and at most about a minute after it ends. It only deletes items whose comment begins with `haldir:`.
 
-The API token must be allowed to read the list as well as to edit it (**Account Filter Lists: Read** and **Edit**). Without read access bans still arrive, but they stay on the list, and the log says so. Cloudflare makes one change of an account at a time, so Haldir sends all new bans in one request and waits for its end before the next. A burst of bans is on the list after a few seconds. If another node or tool is changing a list of the same account, Haldir tries again every few seconds and gives no ban up for it. If there is no room on the list, `haldir bans dead-letters` names the bans and the reason; they are then in force on your machine only.
+The API token must be allowed to read the list as well as to edit it (**Account Filter Lists: Read** and **Edit**). Without read access bans still arrive, but they stay on the list, and the log says so.
 
-```toml title="haldir.toml"
+Cloudflare makes one change per account at a time, so Haldir sends all new bans in one request and waits for it to finish before the next. A burst of bans is on the list after a few seconds. If another node or tool is changing a list of the same account, Haldir tries again every few seconds and gives up no ban because of it.
+
+If there is no room on the list, `haldir bans dead-letters` names the bans and the reason; they are then in force on your machine only.
+
+```toml title="haldir.toml (Cloudflare Lists sink)"
 [enforce]
 cloudflare_account_id = "0123456789abcdef0123456789abcdef"
 cloudflare_list_id = "fedcba9876543210fedcba9876543210"
@@ -221,20 +300,32 @@ cloudflare_api_token_env = "HALDIR_CLOUDFLARE_API_TOKEN"
 ```
   </TabItem>
   <TabItem label="CrowdSec LAPI">
-Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare. An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay. `cscli decisions list` shows the bans with the reason `haldir/active-deception`. Tried with CrowdSec 1.4.6 (Debian 13) and 1.8.3. Version 1.0.9, as in Debian 11, takes the bans, but cannot lift them, because it does not know the filter by scenario.
+Publishes confirmed `DropIp` and IP-backed `TarpitIp` bans to `POST /v1/alerts` (scenario `haldir/active-deception`). A prefix that contains an allowlisted address is not published, neither here nor to Cloudflare.
 
-Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec refuses alerts sent with a plain API key of `cscli bouncers add` (HTTP 401), so no ban arrives; Haldir starts with such a key and logs a warning.
+An unban deletes the decisions of this scenario for the target (`DELETE /v1/decisions`); other decisions for the same address stay. `cscli decisions list` shows the bans with the reason `haldir/active-deception`.
 
-```toml title="haldir.toml"
+Tried with CrowdSec 1.4.6 (Debian 13) and 1.8.3. Version 1.0.9, as in Debian 11, accepts the bans but cannot lift them, because it cannot filter by scenario.
+
+<Aside type="caution" title="Use a machine login, not a bouncer key">
+Use a secret of the form `machine_id:password`, created with `cscli machines add`. CrowdSec refuses alerts sent with a plain API key from `cscli bouncers add` (HTTP 401), so no ban arrives; Haldir starts with such a key and logs a warning.
+</Aside>
+
+```toml title="haldir.toml (CrowdSec LAPI sink)"
 [enforce]
 crowdsec_lapi_url = "http://127.0.0.1:8080"
 crowdsec_api_key_env = "HALDIR_CROWDSEC_API_KEY"
 ```
   </TabItem>
   <TabItem label="Peer Federation (Mesh)">
-Build an **enterprise autonomous, self-healing Post-Quantum mesh** propagating confirmed `DropIp`, `TarpitIp` (IP & NAT-safe session fingerprints), `DropCidr`, and IPv6 `/64` `TarpitCidr` bans in real time across Haldir nodes anywhere on the internet or private LAN ("Herd Immunity") — **zero Tailscale, VPN, or reverse proxy required**. Bootstrap a self-contained Ed25519 Mesh CA + per-node IP-SAN certificates with `haldir peer init-tls` (and add future nodes with `haldir peer issue-cert`), drop unknown source IPs before TLS with `http.peer_allowed_cidrs`, run `http.peer_listen_addr` directly over **NIST FIPS 203 `X25519MLKEM768` PQ-TLS 1.3 + mandatory mTLS** (rotatable zero-downtime on `SIGHUP`), and layer BOTH strict timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp` ±300s) AND **mandatory NIST FIPS 204 `ML-DSA-65` lattice signatures** (`X-Haldir-Signature-ML-DSA-65` verified via `http.peer_ml_dsa_verify_keys`). Brand-new or wiped nodes automatically catch up on startup and periodically via **anti-entropy snapshots** (`GET /_haldir/ingest/peer-snapshot`, `enforce.peer_anti_entropy_secs = 300`), recovered peers automatically self-heal unexpired dead-letters (`enforce.peer_self_heal_dead_letters = true`), operators unban across the whole fleet in one command (`haldir unban <target> --cluster`), compromised nodes are revoked with zero restart directly inside the PQ-TLS 1.3 handshake (`haldir peer revoke` + `haldir reload`), and `haldir peer status` + `haldir report --fleet` provide live fleet health, certificate expiry guards, and cross-server kill-chain correlation.
+Connect Haldir nodes so that a ban on one is applied on all of them within moments ("herd immunity"). It works directly over the internet or a private LAN, with no Tailscale, VPN or reverse proxy needed. Confirmed `DropIp`, `TarpitIp` (IP and NAT-safe session fingerprints), `DropCidr` and IPv6 `/64` `TarpitCidr` bans are shared.
 
-```bash title="2-Command Offline-CA Post-Quantum Mesh Enrollment & Day-2 Fleet Ops"
+- **Certificates:** `haldir peer init-tls` creates a self-contained Ed25519 mesh CA and per-node IP-SAN certificates; `haldir peer issue-cert` adds nodes later.
+- **Who may connect:** `http.peer_allowed_cidrs` drops unknown source IPs before TLS starts. `http.peer_listen_addr` runs post-quantum TLS 1.3 (NIST FIPS 203 `X25519MLKEM768`) with mandatory mutual TLS, and certificates rotate on `SIGHUP` without downtime.
+- **Signed messages:** each message carries both a timestamp-bound `v2` HMAC-SHA256 (`X-Haldir-Timestamp`, ±300 s) and a mandatory NIST FIPS 204 ML-DSA-65 signature (`X-Haldir-Signature-ML-DSA-65`, verified with `http.peer_ml_dsa_verify_keys`).
+- **Catching up:** new or wiped nodes fetch a snapshot at startup and periodically (anti-entropy: `GET /_haldir/ingest/peer-snapshot`, `enforce.peer_anti_entropy_secs = 300`). When an offline peer comes back, unexpired undelivered bans are re-sent (`enforce.peer_self_heal_dead_letters = true`).
+- **Day-2 operations:** `haldir unban <target> --cluster` unbans across the fleet. `haldir peer revoke` plus `haldir reload` revokes a compromised node during the TLS handshake, with no restart. `haldir peer status` and `haldir report --fleet` show fleet health, certificate expiry and cross-server kill-chain correlation.
+
+```bash title="Enroll two nodes in the mesh and run fleet operations"
 # 1. On operator workstation: bootstrap CA + pack per-node bundle (excludes peer-ca.key!)
 haldir peer init-tls --out-dir ./mesh-pki \
   --node web-eu=203.0.113.10 \
@@ -261,7 +352,7 @@ haldir peer revoke --cert ./compromised.crt --config /etc/haldir/haldir.toml && 
 haldir report --fleet --config /etc/haldir/haldir.toml               # cross-server CRITICAL campaign correlation
 ```
 
-```toml title="haldir.toml (Autonomous Self-Healing PQ-mTLS + ML-DSA-65 Mesh)"
+```toml title="haldir.toml (peer mesh with PQ mTLS and ML-DSA-65)"
 [http]
 # Isolated peer-only listener: serves ONLY /_haldir/ingest/peer-{sync,unban,snapshot,health,audit} + /healthz (404 on /metrics & /_haldir/admin/*)
 peer_listen_addr = "0.0.0.0:9092"
@@ -285,9 +376,9 @@ peer_self_heal_dead_letters = true                      # auto-requeue unexpired
 ```
   </TabItem>
   <TabItem label="Alerts & SIEM">
-Formats alerts for Slack, Discord, or OCSF v1.1 Detection Finding (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`). Use `alert_webhook_url_env` and `alert_auth_header_env` (Splunk HEC, Datadog, Elastic) to keep secrets out of TOML.
+Sends alerts to Slack, Discord, or as OCSF v1.1 Detection Findings (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`). Use `alert_webhook_url_env` and `alert_auth_header_env` (Splunk HEC, Datadog, Elastic) to keep secrets out of TOML.
 
-```toml title="haldir.toml"
+```toml title="haldir.toml (alerts and SIEM webhooks)"
 [enforce]
 alert_webhook_url_env = "HALDIR_ALERT_WEBHOOK_URL"
 # alert_auth_header_env = "HALDIR_ALERT_AUTH_HEADER"   # optional Authorization header (Splunk HEC / Datadog / Elastic)
@@ -306,19 +397,25 @@ outbox_max_backoff_ms = 60000
 
 <span id="siem-logging" />
 
-## Enterprise SIEM Logging & Rotation
+## SIEM logging and rotation
 
-`haldir` emits flat top-level NDJSON (`flatten_event`, zero Rust `Debug` dumps) directly to stdout and `audit.jsonl`, with zero ASCII banner corruption in `json` or non-TTY mode so Vector, Fluent Bit, Filebeat, Promtail, and `journald` parse every line cleanly.
+Haldir writes one flat JSON object per line (NDJSON, via `flatten_event`, no Rust `Debug` dumps) to stdout and to `audit.jsonl`. In `json` or non-TTY mode there is no ASCII banner, so Vector, Fluent Bit, Filebeat, Promtail and `journald` parse every line cleanly.
 
-- **Queryable top-level fields:** `event_kind`, `client_ip`, `session_fp`, `method`, `path`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`.
-- **Request behind an event:** `security_audit` and `waf_detection` events name the `method` and `path` of the request (events without a request of their own, such as Sentinel verdicts, leave them out; WAF bridge alerts carry only the reported `path`). The path never has a query string or fragment, is at most 256 bytes (`...` marks a cut), and has no control characters. Segments that look like a token, an e-mail address or a long number are written as `[redacted]`. This is a heuristic: short codes and plain names in a path stay readable, so protect the file like any access log.
-- **Repeated WAF detections:** in `detect` / `shadow_mode` the first `waf_detection` per client, kind and mode is written at once. Repeats are written as summaries with `waf_coalesced = true` every 5 minutes, after 60 seconds of silence, and at shutdown. A detection that contains a client is always written on its own. **To count detections, add up `waf_count`** instead of counting lines; lines from v0.3.6 and older have no `waf_count` and stand for one. `waf_mixed_paths` / `waf_mixed_fingerprints` mark a summary that covers more paths or fingerprints than the latest one it names. `haldir_waf_detections_total` still counts every detection.
-- **Built-in `0600` rotation:** `audit.jsonl` rotates automatically by size under `[observability]` without external `logrotate`.
-
-```toml title="haldir.toml"
+```toml title="haldir.toml (flat JSON audit log with rotation)"
 [observability]
 log_format = "json"                              # "json" (flat NDJSON, no banner) | "pretty"
 audit_jsonl_path = "/var/lib/haldir/audit.jsonl" # mode 0600
 audit_max_bytes = 52428800                       # default 50 MiB
 audit_max_backups = 5                            # default 5 rotated files; Haldir must be able to rename the log, or it empties it at 6 x 50 MiB
 ```
+
+- **Top-level fields you can query:** `event_kind`, `client_ip`, `session_fp`, `method`, `path`, `actor_class`, `containment`, `action_kind`, `decision`, `reason`.
+- **The request behind an event:** `security_audit` and `waf_detection` events name the `method` and `path` of the request. Events without a request of their own, such as Sentinel verdicts, leave them out; WAF bridge alerts carry only the reported `path`.
+- **Paths are trimmed and redacted:** no query string or fragment, at most 256 bytes (`...` marks a cut), no control characters. Segments that look like a token, an e-mail address or a long number become `[redacted]`. This is a heuristic: short codes and plain names stay readable, so protect the file like any access log.
+- **Built-in rotation:** `audit.jsonl` (mode `0600`) rotates by size under `[observability]`, with no external `logrotate`.
+
+### Repeated WAF detections
+
+In `detect` mode and shadow mode, the first `waf_detection` per client, kind and mode is written at once. Repeats are written as summaries with `waf_coalesced = true`: every 5 minutes, after 60 seconds of silence, and at shutdown. A detection that contains a client is always written on its own.
+
+**To count detections, add up `waf_count`** instead of counting lines. Lines from v0.3.6 and older have no `waf_count` and stand for one. `waf_mixed_paths` / `waf_mixed_fingerprints` mark a summary that covers more paths or fingerprints than the latest one it names. `haldir_waf_detections_total` still counts every detection.

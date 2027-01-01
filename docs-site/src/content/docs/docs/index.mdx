@@ -1,17 +1,21 @@
 ---
 title: Quickstart & Install
-description: Install Haldir from a static Linux binary, as a hardened systemd service, from an air-gapped bundle, with Docker Compose, or from source.
+description: Try Haldir in one minute, then install it as a systemd service, with Docker Compose, from an air-gapped bundle, or from source.
 head:
   - tag: title
     content: 'Install Haldir: Linux binary, systemd, Docker, source'
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Tabs, TabItem, Aside, Steps } from '@astrojs/starlight/components';
 import InstallPath from '../../../components/diagrams/InstallPath.astro';
 
-## Quickstart
+Haldir is a self-hosted proxy that catches AI hacking agents and traps them in an endless maze of fake pages. There is no LLM on the defender side, and nothing changes for real users.
 
-Install the SHA-256 verified `v0.3.24` static Linux binary (`~14.7 MiB` PGO Static PIE `musl` / Full RELRO + PIE `glibc`; plus the optional `369.2 KiB` SSE2 / `383.0 KiB` `x86-64-v3` AVX2 `haldir-sentinel` Edge AI micro-sidecar, offline `haldir-sentinel-train`, `15.6 KiB` stripped `haldir-ebpf.o` XDP ELF, and CycloneDX 1.5 SBOM `haldir-sbom.cdx.json` bundled in GitHub Releases with `SHA256SUMS` and Sigstore provenance; pre-Tokio Linux Landlock `ABI::V5` confinement on Linux `>= 5.13`) and launch the interactive TUI demo.
+This page takes you from zero to a running demo in one minute. It then shows how to install Haldir for real: as a systemd service, with Docker Compose, or without internet access.
+
+## Quick start
+
+Run these two lines on Linux (x64 or ARM64). The installer downloads one static binary (~14.7 MiB), checks its SHA-256 checksum, and opens the live demo.
 
 <Tabs>
   <TabItem label="Prebuilt Static (Default)">
@@ -20,9 +24,9 @@ curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/insta
 sh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo
 ```
 
-Without root the binary lands in `~/.haldir/bin`. The installer adds that directory to your shell profile, so new shells find `haldir` on their own. Releases ship Linux binaries only: on macOS, use the From Source tab.
+Without root, the binary goes to `~/.haldir/bin`. The installer adds that directory to your shell profile, so new shells find `haldir` on their own.
 
-Non-root Linux hosts installing to `/usr/local/bin`:
+To install system-wide into `/usr/local/bin`, run the installer as root:
 
 ```bash title="System-wide install"
 sudo sh install.sh && haldir top --demo
@@ -34,61 +38,158 @@ git clone https://github.com/egeominotti/haldir.git
 cd haldir
 sh scripts/install.sh --from-source
 ```
+
+Releases ship Linux binaries only. On macOS and other systems, build from source.
   </TabItem>
 </Tabs>
 
-<Aside type="tip">
-Linux defaults to static `musl` (`--libc auto|musl|glibc`) for zero glibc mismatch across Debian 10–13, Ubuntu 20.04–24.04, Rocky 9, and Alpine. Tried from Linux 4.19 on; XDP needs 5.10, and Landlock 5.13. The pre-install `--version` check executes inside `$BIN_DIR`, remaining safe on `noexec /tmp` hosts.
+The demo starts a real Haldir with a simulated AI agent. You watch the agent follow a hidden instruction and get stuck in the maze.
+
+<Aside type="tip" title="Which Linux versions work?">
+The installer picks a static `musl` build by default (`--libc auto|musl|glibc`), so one binary runs on Debian 10–13, Ubuntu 20.04–24.04, Rocky 9 and Alpine. It is tested from Linux 4.19 on; the optional XDP drop needs 5.10 and Landlock sandboxing needs 5.13. The installer's `--version` check runs inside `$BIN_DIR`, so it also works when `/tmp` is mounted `noexec`.
 </Aside>
+
+**Where to go next:**
+
+- Install it as a service: [systemd](#systemd) or [Docker Compose](#docker).
+- Connect it to your reverse proxy: [Reverse Proxies](./proxies/).
+- Watch before you block: start in shadow mode (`shadow_mode = true`), which records what Haldir would do and bans nobody. See the [FAQ](./faq/).
 
 <span id="systemd" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Production systemd
+## Install as a systemd service
 
-Provision a non-root `haldir` service (`1.1 OK` systemd exposure score) with auto-detected profile and proxy snippet.
+This is the recommended setup for a production server. Haldir runs as a non-root `haldir` user in a hardened unit (systemd exposure score 1.1 OK).
+
+With `--auto`, the installer detects your reverse proxy and backend, picks a [starter profile](#profiles), and writes the matching proxy snippet.
 
 <InstallPath />
 
-```bash title="Zero-touch universal systemd install (auto-detects proxy + backend stack)"
+```bash title="Install as a systemd service (auto-detects proxy and backend)"
 sudo sh install.sh --systemd --auto
 
-# Optional: enroll directly into a Post-Quantum mTLS + ML-DSA-65 mesh in the same command
+# Optional: join a mesh of Haldir nodes (post-quantum mTLS + ML-DSA-65) in the same step
 sudo sh install.sh --systemd --auto --peer-bundle ./node-eu.bundle.json
 ```
 
-| Path | Mode / Owner | Purpose |
+The installer creates these files:
+
+| Path | Mode / owner | What it is |
 | --- | --- | --- |
-| `/usr/local/bin/haldir` | `0755` `root:root` | Active binary (previous version kept at `haldir.prev`) |
-| `/etc/haldir/haldir.toml` | `0640` `root:haldir` | Active config (preserved on upgrades) |
-| `/var/lib/haldir/` | `0700` `haldir:haldir` | SQLite WAL DB, audit log, and `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_{ed25519,ecdsa,rsa}_key`) |
-| `/run/haldir/check.sock` *(opt-in)* | `0660` `haldir:haldir` | Optional Unix domain socket data-plane listener when `http.check_unix_socket` is set (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750`; add proxy user to group `haldir`) |
-| `/etc/haldir/proxies/*.conf` | `0644` `root:haldir` | Hardened reverse-proxy snippet(s) matching installed proxy. A file that you have changed is kept; the new one is then beside it as `*.conf.new` |
-| `/etc/systemd/system/haldir.service` | `0644` `root:root` | Hardened unit (`1.1 OK`, `RemoveIPC=true`, `systemctl reload` that fails if Haldir refuses the new configuration or certificate). Each `--systemd` run replaces it and keeps a changed one as `haldir.service.prev`: put your own settings into `systemctl edit haldir`, which stays |
+| `/usr/local/bin/haldir` | `0755` `root:root` | The binary. The previous version is kept as `haldir.prev` |
+| `/etc/haldir/haldir.toml` | `0640` `root:haldir` | The configuration. Upgrades keep it |
+| `/var/lib/haldir/` | `0700` `haldir:haldir` | SQLite WAL database, audit log, and the `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_{ed25519,ecdsa,rsa}_key`) |
+| `/run/haldir/check.sock` *(opt-in)* | `0660` `haldir:haldir` | Optional Unix socket for proxy checks, created when `http.check_unix_socket` is set (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750`). Add your proxy's user to the `haldir` group |
+| `/etc/haldir/proxies/*.conf` | `0644` `root:haldir` | Hardened snippet(s) for the proxy that was found. A file you have changed is kept, and the new one is written beside it as `*.conf.new` |
+| `/etc/systemd/system/haldir.service` | `0644` `root:root` | Hardened unit (1.1 OK, `RemoveIPC=true`). `systemctl reload` fails if Haldir refuses the new configuration or certificate |
+
+<Aside type="caution" title="Put your own unit settings in an override">
+Each `--systemd` run replaces `haldir.service` and keeps a changed one as `haldir.service.prev`. Put your own settings in `systemctl edit haldir`, which survives upgrades.
+</Aside>
+
+<span id="docker" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Docker Compose
+
+The image is distroless (no shell or package manager) and runs as a non-root user (`65532:65532`). Its filesystem is read-only (`read_only: true`) and it has no Linux capabilities (`cap_drop: [ALL]`). The control and check ports are published on loopback only.
+
+<Steps>
+
+1. Create the configuration, the keys and the data directory, and give the directory to the container user.
+
+    ```bash title="Bootstrap config, keys, and ownership"
+    haldir init --output ./haldir.toml --data-dir ./haldir-data
+    chown -R 65532:65532 ./haldir-data
+    # With rootless Docker this user has another number on the host, so let a container do it:
+    #   docker run --rm -v "$PWD/haldir-data:/d" busybox chown -R 65532:65532 /d
+    ```
+
+2. Bind the listeners to `0.0.0.0` inside the container and point paths to `/var/lib/haldir/...`. `docker-compose.yml` still keeps the host ports 9090 and 9091 on loopback only.
+
+    ```toml title="haldir.toml (container overrides)"
+    # Keep this line above the first [section]. The last entry is the subnet that docker-compose.yml pins.
+    trusted_proxies = ["127.0.0.1/8", "::1/128", "10.90.91.0/24"]
+
+    [http]
+    listen_addr = "0.0.0.0:8080"
+    admin_listen_addr = "0.0.0.0:9090"
+    check_listen_addr = "0.0.0.0:9091"
+
+    [ssh]
+    listen_addr = "0.0.0.0:2222"
+    host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
+
+    [storage]
+    sqlite_path = "/var/lib/haldir/haldir.db"
+
+    [observability]
+    audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # read-only rootfs; auto-rotates at 50 MiB (5 backups, mode 0600)
+    ```
+
+3. Build and start the container.
+
+    ```bash title="Build and start the hardened container"
+    docker compose up -d --build
+    ```
+
+</Steps>
+
+After you change `haldir.toml`, run `docker compose restart haldir`. A reload is not enough: Compose mounts the single file, and that mount keeps pointing at the old file when an editor or `sed -i` replaces it. See [Zero-Downtime SIGHUP Reload](./cli/#sighup).
+
+<Aside type="caution" title="Haldir in a container must trust the proxy in front of it">
+A reverse proxy on the host reaches the container from the gateway of the Docker network (`10.90.91.1`), not from loopback. If `trusted_proxies` does not contain that address, Haldir ignores the proxy's headers: attacks in the URL are not seen, all visitors count as one address, and a ban for one of them hits everyone. Haldir then logs `a check came from a proxy that is not in trusted_proxies` once a minute.
+
+- If `10.90.91.0/24` is already used in your network, choose another range in `docker-compose.yml` and in `haldir.toml`.
+- A Compose network from before the subnet was pinned keeps its old range until you run `docker compose down` once.
+- Do not publish port 8080 on IPv6, and with rootless Docker or Docker Desktop publish it on `127.0.0.1` only. Visitors who come in that way look like the trusted gateway and could get other visitors banned by sending their address in `X-Forwarded-For`.
+- On Kubernetes, trust the addresses of the ingress controller's pods. See the header of the [Kubernetes config](./proxies/#snippets).
+</Aside>
 
 <span id="profiles" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Starter Profiles
+## Starter profiles
 
-<Aside type="note" title="Strictly Stack-Agnostic Core">
-  Haldir protects **any** HTTP, SSH, or TCP backend equally — Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA origins. Every `--profile` pack below is strictly an optional opt-in template, never core coupling. In `v0.3.5`, Haldir also locks native IPv6 `/128` hosts on the first confirmed canary hit (closing single-host UA rotation while preserving `/64` neighbors and IPv4 CGNAT), embeds GET-navigable `?sync_token=` links in Cognitive Goal-Sinks, and serves format-faithful passive artifact decoys.
-</Aside>
+A profile decides what the fake content looks like: the style of the maze (`http.maze_template`) and which canaries are seeded into the database. A canary is a fake secret, route or key that only an attacker would ever use, so any use of it is proof.
 
-Select a decoy pack with `--profile` to match `http.maze_template` and seeded SQLite canaries.
+Pick the profile closest to your site with `--profile`. It is an optional template that only changes the decoys: Haldir protects any HTTP, SSH or TCP backend, including Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA sites.
 
-| `--profile` | `http.maze_template` | Seeded Canaries / Behavior |
+| `--profile` | `http.maze_template` | Seeded canaries and behavior |
 | --- | --- | --- |
-| `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`; with `--auto` enables production `forward_auth` (with Apache `inline`, for an app on `127.0.0.1:3000`; `standalone` without a proxy), `[waf] mode = "tarpit"` (with Apache [without request bodies](./zero-rule-waf/#shadow-soak-promotion)), `response_dlp_enabled = true`, `nat_safe_inline_blocking = true`, and IPv6 `/64` escalation |
+| `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`. With `--auto` it also turns on production settings (see below) |
 | `default` | `enterprise` | Stateless route (`/_internal/canary/...`), AWS keypair, bearer token |
-| `wordpress` | `wordpress` | Nine routes (`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`), AWS keypair, SSH pubkey (`11` canaries total); turns on `http.exploit_traps` & `http.wp_users_decoy`. `/xmlrpc.php` is strictly opt-in — add it only when XML-RPC, `X-Pingback`, and `EditURI` are disabled and Jetpack is unused |
-| `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair; turns on `http.exploit_traps` |
+| `wordpress` | `wordpress` | 11 canaries: nine routes, an AWS keypair and an SSH public key. Turns on `http.exploit_traps` and `http.wp_users_decoy` (routes listed below) |
+| `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair. Turns on `http.exploit_traps` |
 | `mcp` | `graphql` | MCP bait tools (`export_prod_secrets`, `override_rbac_policy`, `dump_oauth_tokens`, `read_private_ssh_keys`), route, semantic nonce, AWS keypair |
 | `k8s` | `admin` | `/api/v1/namespaces/kube-system/secrets`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, `/metrics/internal/etcd`, route, AWS keypair, SSH pubkey |
 
+With `--auto`, the `auto` profile also sets:
+
+- `forward_auth` mode in production (with Apache: `inline`, for an app on `127.0.0.1:3000`; `standalone` when there is no proxy).
+- `[waf] mode = "tarpit"` (with Apache, [without request bodies](./zero-rule-waf/#shadow-soak-promotion)).
+- `response_dlp_enabled = true`.
+- `nat_safe_inline_blocking = true`.
+- IPv6 `/64` escalation.
+
+<details>
+<summary>The nine WordPress decoy routes</summary>
+
+`/.env`, `/.git/config`, `/wp-config.php.bak`, `/wp-config.php~`, `/wp-admin/backup.sql`, `/wp-content/debug.log`, `/wp-json/wp/v2/users/export`, `/adminer.php`, `/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php`.
+
+`/xmlrpc.php` is opt-in. Add it only when XML-RPC, `X-Pingback` and `EditURI` are disabled and Jetpack is unused.
+
+</details>
+
+Since v0.3.5, a confirmed canary hit from a native IPv6 address bans that single host (`/128`), so it cannot escape by rotating user agents. Its `/64` neighbours and IPv4 users behind carrier-grade NAT (CGNAT) are left alone.
+
+The same release added GET-navigable `?sync_token=` links in the maze (Cognitive Goal-Sink, see [Detection](./detection/#cognitive-goal-sink)) and passive artifact decoys that match the real file formats.
+
 <span id="offline" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
-## Air-Gapped, Doctor & Rollback
+## Updates, offline installs and rollback
 
-Run deterministic offline installs, Sigstore provenance verification, health diagnostics, and atomic rollbacks.
+Haldir updates itself, verifies every download, and can always go back one version. The same commands work without internet access from a local bundle (the release archive plus `SHA256SUMS`).
+
+Run `haldir doctor` at any time: it checks your setup and changes nothing.
 
 ```bash title="Air-gapped, attestation, doctor, rollback, uninstall"
 # Self-update directly from the installed binary (SHA-256 verified + atomic .prev rollback)
@@ -102,7 +203,7 @@ sudo haldir update --offline-dir ./bundle --restart-systemd --json
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`
-sh install.sh --version v0.3.24 --verify-attestation
+sh install.sh --version v0.3.25 --verify-attestation
 
 # Non-destructive preflight: binary, config, TLS PEM, 0600 keys, /sys/fs/bpf XDP, live daemon
 haldir doctor
@@ -115,52 +216,14 @@ sudo sh install.sh --rollback --systemd
 sudo sh install.sh --uninstall --systemd
 ```
 
-<span id="docker" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+## What's in a release
 
-## Hardened Docker Compose
+Each [GitHub Release](https://github.com/egeominotti/haldir/releases) contains:
 
-Run the distroless non-root image (`65532:65532`, `read_only: true`, `cap_drop: [ALL]`) with loopback-only control and check ports.
+- `haldir`: the main binary (~14.7 MiB), built with profile-guided optimization (PGO). The `musl` build is a Static PIE; the `glibc` build has Full RELRO + PIE.
+- `haldir-sentinel` (optional): a small behavioral-detection sidecar, ~369 KiB (SSE2) or ~383 KiB (`x86-64-v3` AVX2). `haldir-sentinel-train` trains its model offline. See [Edge AI Sentinel](./sentinel/).
+- `haldir-ebpf.o` (optional): the ~16 KiB stripped XDP program that drops banned traffic in the kernel.
+- `haldir-sbom.cdx.json`: a CycloneDX 1.5 software bill of materials (SBOM).
+- `SHA256SUMS` and Sigstore build provenance, so you can verify what you downloaded.
 
-```bash title="1. Bootstrap config, keys, and ownership"
-haldir init --output ./haldir.toml --data-dir ./haldir-data
-chown -R 65532:65532 ./haldir-data
-# With rootless Docker this user has another number on the host, so let a container do it:
-#   docker run --rm -v "$PWD/haldir-data:/d" busybox chown -R 65532:65532 /d
-```
-
-Bind container listeners to `0.0.0.0` and point paths to `/var/lib/haldir/...` (`docker-compose.yml` keeps host `:9090`/`:9091` loopback-only):
-
-```toml title="haldir.toml (container overrides)"
-# Keep this line above the first [section]. The last entry is the subnet that docker-compose.yml pins.
-trusted_proxies = ["127.0.0.1/8", "::1/128", "10.90.91.0/24"]
-
-[http]
-listen_addr = "0.0.0.0:8080"
-admin_listen_addr = "0.0.0.0:9090"
-check_listen_addr = "0.0.0.0:9091"
-
-[ssh]
-listen_addr = "0.0.0.0:2222"
-host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
-
-[storage]
-sqlite_path = "/var/lib/haldir/haldir.db"
-
-[observability]
-audit_jsonl_path = "/var/lib/haldir/audit.jsonl"   # read-only rootfs; auto-rotates at 50 MiB (5 backups, mode 0600)
-```
-
-```bash title="2. Build and start hardened container"
-docker compose up -d --build
-```
-
-After a change to `haldir.toml` run `docker compose restart haldir`. A reload can still see the old file, because the mount of a single file stays on it when an editor or `sed -i` puts a new one in its place. See [Zero-Downtime SIGHUP Reload](./cli/#sighup).
-
-<Aside type="caution" title="Haldir in a container must trust the proxy in front of it">
-A reverse proxy on the host reaches the container from the gateway of the Docker network (`10.90.91.1`), not from loopback. If `trusted_proxies` does not contain that address, Haldir ignores the proxy's headers: attacks in the URL are not seen, all visitors count as one address, and a ban for one of them hits everyone. Haldir then logs `a check came from a proxy that is not in trusted_proxies` once a minute.
-
-- If `10.90.91.0/24` is already used in your network, choose another range in `docker-compose.yml` and in `haldir.toml`.
-- A Compose network from before the subnet was pinned keeps its old range until you run `docker compose down` once.
-- Do not publish port `8080` on IPv6, and with rootless Docker or Docker Desktop publish it on `127.0.0.1` only. Visitors who come in that way look like the trusted gateway and could get other visitors banned by sending their address in `X-Forwarded-For`.
-- On Kubernetes, trust the addresses of the ingress controller's pods. See the header of the [Kubernetes config](./proxies/#snippets).
-</Aside>
+On Linux 5.13 and later, Haldir sandboxes itself with Landlock `ABI::V5` before it starts its async runtime (pre-Tokio).

@@ -2,6 +2,18 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Docs, README & Website Plain-Language Rewrite (2027-01-01, docs-only)
+
+Rewrote every user-facing surface around one message ("a self-hosted proxy that catches AI hacking agents and traps them in an endless maze of fake pages; no LLM on the defender side, nothing changes for real users") and three pillars: Catch / Trap / Block.
+
+- **`README.md`:** half the length. Sections are pitch, why, how it works, what you get, a 3-step quickstart (advanced installs in `<details>`), daily commands, and "Built like critical infrastructure". The `v0.3.5` highlights moved out (see `CHANGELOG.md`).
+- **Homepage (`docs-site/src/components/HomeLanding.astro`, `index.mdx`, `astro.config.mjs`, `src/lib/site.ts`):** new hero copy and the Catch/Trap/Block cards. Stale numbers fixed (`~9.0 MiB` to `~14.7 MiB`, `v0.3.24` to `v0.3.25`). The headline `288k/s` figure, measured without the WAF, was swapped for `~67k/s` measured with it. Fixed the broken `#apache` / `#kubernetes` proxy anchors, which existed before this change.
+- **Docs pages (`docs-site/src/content/docs/docs/*.mdx`):** every page now runs plain intro, then quick start (`<Steps>`), then reference tables, then internals in `<details>`. Headings are in sentence case and every code block has a `title=`. No config key, flag, default, snippet or caveat was removed, and all old anchors still resolve.
+- **Wording rules for future edits:**
+  - The **maze** is the fake-page graph (`http.maze_template`). The **Cognitive Goal-Sink** is an *optional maze mode* (`http.tarpit_sink`, default `off`), not the maze.
+  - Don't claim "only an AI agent obeys" the bait. The accurate claim: whoever acts on it is a program reading what no person sees.
+- **Verification:** `npx astro build` passes (12 pages). A script checked 229 internal links and anchors, README included, and found no broken ones. I reviewed the homepage, Quickstart and Proxies pages visually in the local preview. No Rust code changed.
+
 ## Known Limits Closure, Native TLS JA4 & `tarpit_sink` Proxmox Profile (`v0.3.25`)
 
 Closed every documented code-fixable known limit in one release and verified across both 4-pillar Proxmox KVM profiling (`VM 906`, purged) and the full 19-domain Debian 13 Linux `6.12.118` E2E torture matrix + live 6-feature E2E (`VM 907`, purged):
