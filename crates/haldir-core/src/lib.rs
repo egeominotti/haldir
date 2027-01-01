@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod actor;
+mod actor_fp;
 pub mod canary;
 pub mod canonical;
 pub mod classifier;
@@ -99,7 +100,8 @@ pub use waf::{
     AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_FIELD_SCAN_BYTES,
     MAX_LOGIN_TRACKED_IPS, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding,
     ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
-    classify_login_submission, detect_protocol_anomaly, inspect_request, inspect_response_leak,
-    is_binary_mime, is_clean_static_asset_request, is_inline_404_probe_path, is_path_excluded,
-    is_probeable_script_path, opens_json, script_probe_path_hash, script_probe_slot,
+    classify_login_submission, detect_protocol_anomaly, inspect_request, inspect_request_checked,
+    inspect_response_leak, is_binary_mime, is_clean_static_asset_request,
+    is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, opens_json,
+    script_probe_path_hash, script_probe_slot,
 };

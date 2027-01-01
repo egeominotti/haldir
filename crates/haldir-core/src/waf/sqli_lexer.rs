@@ -1,6 +1,7 @@
 use super::byte_flags::{F_DQUOTE, F_SQUOTE};
 use super::sqli_dialect::{Conditional, Dialect, Disputed, in_each_dialect};
 use super::sqli_grammar::match_sqli_tokens;
+use super::sqli_prefilter::{has_sqli_trigger, skip_number};
 use super::sqli_probes::{caret_joins_a_value, ends_in_comment, is_asking_call, is_field_name};
 use super::sqli_shape::{cut_off_expression, may_start_number};
 use super::sqli_tokens::{SqlTok, TokTag, TokenRing, number_tag};
@@ -12,6 +13,19 @@ pub(super) fn detect_syntactic_sqli(input: &[u8], flags: u16) -> Option<&'static
     if input.len() < 4 { return None; }
     let (has_single, has_double) = (flags & F_SQUOTE != 0, flags & F_DQUOTE != 0);
     if (has_single || has_double) && ends_in_comment(input) { return Some("sqli:cut_off_query"); }
+    if !has_sqli_trigger(input) { return None; }
+    detect_syntactic_sqli_core(input, has_single, has_double)
+}
+
+#[cfg(test)]
+pub(super) fn detect_syntactic_sqli_unfiltered(input: &[u8], flags: u16) -> Option<&'static str> {
+    if input.len() < 4 { return None; }
+    let (has_single, has_double) = (flags & F_SQUOTE != 0, flags & F_DQUOTE != 0);
+    if (has_single || has_double) && ends_in_comment(input) { return Some("sqli:cut_off_query"); }
+    detect_syntactic_sqli_core(input, has_single, has_double)
+}
+
+fn detect_syntactic_sqli_core(input: &[u8], has_single: bool, has_double: bool) -> Option<&'static str> {
     in_each_dialect(|dialect, met| {
         let scan = |initial_quote| scan_context(input, dialect, met, initial_quote);
         scan(None)
@@ -126,7 +140,7 @@ fn lex_one(input: &[u8], i: usize) -> (Option<SqlTok>, TokTag, usize) {
         b'<' | b'>' => (Some(SqlTok::CompOp), TokTag::None, i + 1),
         b'@' => lex_var(input, i),
         b'0'..=b'9' => {
-            let j = consume_number(input, i);
+            let j = skip_number(input, i);
             let tag = number_tag(input.get(i..j));
             (Some(SqlTok::Number), if tag == TokTag::Year && counts_rows(input, i) { TokTag::None } else { tag }, j)
         }
@@ -268,24 +282,6 @@ pub(super) fn closing_quote(input: &[u8], mut i: usize, quote: u8) -> Option<usi
         i += 1;
     }
     None
-}
-
-fn consume_number(input: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    if input.get(i) == Some(&b'0') && matches!(input.get(j), Some(b'x' | b'X' | b'b' | b'B')) {
-        j += 1;
-        while input.get(j).is_some_and(u8::is_ascii_hexdigit) { j += 1; }
-        return j;
-    }
-    while input.get(j).is_some_and(|c| c.is_ascii_digit() || *c == b'.') { j += 1; }
-    if matches!(input.get(j), Some(b'e' | b'E')) {
-        let exp = j + 1 + usize::from(matches!(input.get(j + 1), Some(b'+' | b'-')));
-        if input.get(exp).is_some_and(u8::is_ascii_digit) {
-            j = exp;
-            while input.get(j).is_some_and(u8::is_ascii_digit) { j += 1; }
-        }
-    }
-    j
 }
 
 pub(super) fn find_block_comment_end(input: &[u8], i: usize) -> usize {

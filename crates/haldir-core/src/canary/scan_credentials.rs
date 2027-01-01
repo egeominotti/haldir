@@ -82,15 +82,23 @@ impl CanaryEngine {
     pub(super) fn scan_cookie_header(
         &self, value: &str, semantic_match: &mut Option<CanaryMatch>,
     ) -> Option<CanaryMatch> {
-        if value.len() < STATELESS_TOKEN_B64_LEN && !self.has_static_credential() {
+        let has_static = self.has_static_credential();
+        if value.len() < STATELESS_TOKEN_B64_LEN && !has_static {
             return None;
         }
         for pair in value.split(';') {
             let Some((_, raw)) = pair.split_once('=') else { continue };
+            if !has_static && raw.len() < STATELESS_TOKEN_B64_LEN {
+                continue;
+            }
             let trimmed = raw.trim();
             let candidate = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(trimmed);
-            let parsed = self.parse_stateless(candidate);
-            if let Some(found) = self.match_parsed_credential(parsed.as_ref(), candidate, "cookie") {
+            let parsed = (candidate.len() == STATELESS_TOKEN_B64_LEN)
+                .then(|| self.parse_stateless(candidate))
+                .flatten();
+            if (parsed.is_some() || has_static)
+                && let Some(found) = self.match_parsed_credential(parsed.as_ref(), candidate, "cookie")
+            {
                 return Some(found);
             }
             if semantic_match.is_none()

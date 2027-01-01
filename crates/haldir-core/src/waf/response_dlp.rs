@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::response_dlp_pem::detect_private_key_pem;
+use super::response_dlp_prefilter::{
+    HIT_APP_CONFIG, HIT_CMD, HIT_PASSWD, HIT_PEM, HIT_PROC_ENV, HIT_SHADOW, find_bytes_fast,
+    scan_dlp_mask,
+};
 use crate::policy::MAX_RESPONSE_DLP_MAX_BYTES;
 
 /// High-precision exfiltration leak category detected in an upstream HTTP response.
@@ -43,16 +47,33 @@ type LeakDetector = fn(&[u8]) -> Option<&'static str>;
 pub fn inspect_response_leak(body: &[u8]) -> Option<ResponseLeakFinding> {
     if body.len() < 16 { return None; }
     let slice = body.get(..body.len().min(MAX_RESPONSE_DLP_MAX_BYTES)).unwrap_or(body);
-    let checks: [(ResponseLeakKind, LeakDetector); 6] = [
-        (ResponseLeakKind::PrivateKeyPem, detect_private_key_pem),
-        (ResponseLeakKind::UnixShadow, detect_unix_shadow),
-        (ResponseLeakKind::UnixPasswd, detect_unix_passwd),
-        (ResponseLeakKind::ProcEnviron, detect_proc_environ),
-        (ResponseLeakKind::AppConfigSecret, detect_app_config_secret),
-        (ResponseLeakKind::CommandOutput, detect_command_output),
+    let mask = scan_dlp_mask(slice);
+    if mask == 0 {
+        return None;
+    }
+    inspect_response_leak_masked(slice, mask)
+}
+
+#[cfg(test)]
+pub(super) fn inspect_response_leak_unfiltered(body: &[u8]) -> Option<ResponseLeakFinding> {
+    if body.len() < 16 { return None; }
+    let slice = body.get(..body.len().min(MAX_RESPONSE_DLP_MAX_BYTES)).unwrap_or(body);
+    inspect_response_leak_masked(slice, super::response_dlp_prefilter::ALL_HITS)
+}
+
+fn inspect_response_leak_masked(slice: &[u8], mask: u8) -> Option<ResponseLeakFinding> {
+    let checks: [(u8, ResponseLeakKind, LeakDetector); 6] = [
+        (HIT_PEM, ResponseLeakKind::PrivateKeyPem, detect_private_key_pem),
+        (HIT_SHADOW, ResponseLeakKind::UnixShadow, detect_unix_shadow),
+        (HIT_PASSWD, ResponseLeakKind::UnixPasswd, detect_unix_passwd),
+        (HIT_PROC_ENV, ResponseLeakKind::ProcEnviron, detect_proc_environ),
+        (HIT_APP_CONFIG, ResponseLeakKind::AppConfigSecret, detect_app_config_secret),
+        (HIT_CMD, ResponseLeakKind::CommandOutput, detect_command_output),
     ];
-    for (kind, detector) in checks {
-        if let Some(fingerprint) = detector(slice) {
+    for (bit, kind, detector) in checks {
+        if mask & bit != 0
+            && let Some(fingerprint) = detector(slice)
+        {
             return Some(ResponseLeakFinding { kind, fingerprint });
         }
     }
@@ -60,9 +81,7 @@ pub fn inspect_response_leak(body: &[u8]) -> Option<ResponseLeakFinding> {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    (!needle.is_empty() && haystack.len() >= needle.len())
-        .then(|| haystack.windows(needle.len()).position(|w| w == needle))
-        .flatten()
+    find_bytes_fast(haystack, needle)
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool { find_bytes(haystack, needle).is_some() }

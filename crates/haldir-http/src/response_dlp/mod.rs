@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_RANGE, RANGE};
+use axum::http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream as futures_stream};
@@ -72,6 +72,13 @@ fn is_dlp_inspectable_response(headers: &HeaderMap) -> bool {
         .any(|m| mime.eq_ignore_ascii_case(m))
 }
 
+/// Result of inline Response DLP inspection: preserves already-buffered complete bodies without
+/// re-wrapping them into a synthetic `reqwest::Response` stream.
+pub(crate) enum InspectedUpstream {
+    Stream(reqwest::Response),
+    Buffered(Bytes),
+}
+
 /// Judges an upstream response by up to `waf.response_dlp_max_bytes` of its body before any of it is
 /// delivered. A clean response is handed back whole, to be finished like any other. `Err` is what the
 /// client gets instead of a leak (system files, credentials, private keys, RCE output), or instead of
@@ -81,24 +88,26 @@ pub(crate) async fn inspect_inline_response(
     state: &HttpState, ctx: &RequestContext, policy: &HaldirConfig, status: StatusCode,
     method: &Method, path: &str, inbound_headers: &HeaderMap, upstream: reqwest::Response,
     out_headers: &HeaderMap,
-) -> Result<reqwest::Response, Response> {
+) -> Result<InspectedUpstream, Response> {
     let max_bytes = policy.waf.response_dlp_max_bytes.min(MAX_RESPONSE_DLP_MAX_BYTES);
     if !policy.waf.response_dlp_enabled || max_bytes == 0 || *method == Method::HEAD
         || policy.is_allowlisted(ctx.client_ip) || !is_dlp_inspectable_response(out_headers)
     {
-        return Ok(upstream);
+        return Ok(InspectedUpstream::Stream(upstream));
     }
 
     if effective_dlp_mode(policy) == WafMode::Detect {
         let beginning = Beginning::new(max_bytes, ctx.client_ip, path.to_owned(), policy.shadow_mode);
         let body = reqwest::Body::wrap_stream(beginning.beside(upstream.bytes_stream()));
-        return Ok(reqwest::Response::from(axum::http::Response::new(body)));
+        return Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))));
     }
 
-    let outcome = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT).await;
-    let (BufferOutcome::Complete(seen)
-    | BufferOutcome::Passthrough { prefix: seen, .. }
-    | BufferOutcome::StreamErr { prefix: seen, .. }) = &outcome;
+    let hint = out_headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<usize>().ok());
+    let outcome = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), max_bytes, DLP_BUFFER_TIMEOUT, hint).await;
+    let seen: &[u8] = match &outcome {
+        BufferOutcome::Complete(buf) => buf.as_ref(),
+        BufferOutcome::Passthrough { prefix, .. } | BufferOutcome::StreamErr { prefix, .. } => prefix.as_slice(),
+    };
     if let Some(finding) = inspect_response_leak(seen)
         && let Some(resp) = enforce_dlp_finding(state, policy, ctx, path, inbound_headers, finding)
     {
@@ -114,19 +123,21 @@ pub(crate) async fn inspect_inline_response(
         return Err(StatusCode::RANGE_NOT_SATISFIABLE.into_response());
     }
 
-    let body = match outcome {
-        BufferOutcome::Complete(buf) => reqwest::Body::from(buf),
+    match outcome {
+        BufferOutcome::Complete(buf) => Ok(InspectedUpstream::Buffered(buf)),
         BufferOutcome::Passthrough { prefix, rest } if prefix.len() < max_bytes => {
-            inspect_delayed_tail(prefix, rest, max_bytes, state, ctx, path)
+            let body = inspect_delayed_tail(prefix, rest, max_bytes, state, ctx, path);
+            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
         }
         BufferOutcome::Passthrough { prefix, rest } => {
-            reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix))]).chain(rest))
+            let body = reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix))]).chain(rest));
+            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
         }
         BufferOutcome::StreamErr { prefix, err } => {
-            reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix)), Err(err)]))
+            let body = reqwest::Body::wrap_stream(futures_stream::iter([Ok(Bytes::from(prefix)), Err(err)]));
+            Ok(InspectedUpstream::Stream(reqwest::Response::from(axum::http::Response::new(body))))
         }
-    };
-    Ok(reqwest::Response::from(axum::http::Response::new(body)))
+    }
 }
 
 /// `true` for a partial response with bytes the client picked. They can leave out just those that give

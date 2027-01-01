@@ -191,7 +191,7 @@ fn evaluate_check(
             return Some(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
         }
         maybe_handle_check_waf_pairs(
-            state, policy, &ctx, check_method, raw_path, query, pairs, tarpit_status, counted,
+            state, policy, &ctx, check_method, raw_path, query, pairs, tarpit_status, counted, now_ms, allowlisted,
         )
     });
     if let Some(resp) = scan_resp {

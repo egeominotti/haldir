@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
-    ActorKey, ActorState, AdaptiveRateGuard, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
+    ActorKey, ActorState, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
     DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
     PassiveOnlySanitizer, RouterState, ScriptProbeGuard, derive_stealth_bait_prefix, format_stealth_bait_path,
     format_stealth_html_comment, format_stealth_link_header, stealth_link_rel,
@@ -18,12 +18,14 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
+use crate::bait_cache::BaitCache;
 use crate::buffers::FastUploads;
 use crate::sending::SendRoom;
 use crate::upstream::Upstream;
 use crate::inline_permit::InlineBulkhead;
 use crate::memory_room::{Memory, MemoryInUse};
 use crate::persist::deterministic_canary_id;
+use crate::rate_guard::ShardedRateGuard;
 use crate::sentinel_client::SentinelHandle;
 use crate::story::Stage;
 use crate::waf_log::WafDetectionLog;
@@ -210,7 +212,7 @@ pub(crate) struct HttpStateInner {
     pub(crate) actors: Arc<Mutex<HashMap<ActorKey, ActorState>>>,
     pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     pub(crate) mcp_progress: Arc<Mutex<HashMap<String, McpSessionProgress>>>,
-    pub(crate) waf_rate_guard: Arc<Mutex<AdaptiveRateGuard>>,
+    pub(crate) waf_rate_guard: Arc<ShardedRateGuard>,
     pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
     pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
@@ -252,6 +254,8 @@ pub(crate) struct CachedWebBait {
     pub(crate) json_ld_api_key: String,
     pub(crate) link_header: String,
     pub(crate) link_rel: &'static str,
+    pub(crate) allowed_origin: String,
+    pub(crate) poly_cache: Arc<BaitCache>,
 }
 
 impl CachedWebBait {
@@ -287,6 +291,8 @@ impl CachedWebBait {
             json_ld_api_key,
             link_header,
             link_rel: stealth_link_rel(node_secret),
+            allowed_origin: http_cfg.allowed_origin.clone(),
+            poly_cache: Arc::new(BaitCache::new()),
         }
     }
 }

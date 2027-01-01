@@ -4,7 +4,7 @@ use std::fmt;
 use serde::Serialize;
 use thiserror::Error;
 
-use super::commands::check_forbidden_patterns;
+use super::commands::check_forbidden_patterns_with_scratch;
 use super::escape::check_normalized_views;
 use super::urls::{check_urls, parse_origin};
 
@@ -66,12 +66,13 @@ impl PassiveOnlySanitizer {
         } else {
             Cow::Borrowed(raw)
         };
-        check_forbidden_patterns(&lower)?;
+        let mut quote_scratch = (String::new(), String::new());
+        check_forbidden_patterns_with_scratch(&lower, &mut quote_scratch)?;
 
         let allowed = parse_origin(allowed_origin);
         check_urls(&lower, allowed.as_ref())?;
         check_normalized_views(&lower, |view| {
-            check_forbidden_patterns(view)?;
+            check_forbidden_patterns_with_scratch(view, &mut quote_scratch)?;
             check_urls(view, allowed.as_ref())
         })?;
 

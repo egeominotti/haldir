@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Inline Response DLP `3.60×`, Zero-Rule WAF `+14%` & 60s Stealth Bait Cache (`v0.3.23`)
+
+Deep Proxmox KVM profiling on `v0.3.22` (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `shadow_mode = false`, Landlock `ABI::V5`) exposed Response DLP's 14+ scalar scans (`-71.6%` inline HTML hit), `sqli_lexer::scan_context` running on every clean header (`4.96%` live CPU), global `Mutex<AdaptiveRateGuard>` contention, redundant `Referer` double-scanning, uncached 60s stealth bait crypto/sanitization, DOM-allocating JSON canary checks, and `CharSearcher` overhead in `PassiveOnlySanitizer`.
+
+- **All P0–P2 wins verified BEFORE (`deep-v0322`) vs AFTER (`opt-after`) on Proxmox KVM (`VM 906` purged cleanly):**
+  - **Response DLP SIMD (`response_dlp_prefilter.rs`) + zero double-buffering (`InspectedUpstream::Buffered`, single-chunk zero-copy `buffer_bounded_stream`)**: 16 KiB HTML Solo DLP `7,471 -> 26,912 req/s` (**`3.60×`**, overhead `-71.6% -> -0.6%`); 16 KiB HTML Full (DLP + Web Canary) `7,158 -> 25,765 req/s` (**`3.60×`**, `p99 6.458 -> 1.793 ms`); 4 KiB JSON Full `16,177 -> 21,926 req/s` (**`+35.5%`**); POST JSON Full `15,004 -> 20,574 req/s` (**`+37.1%`**).
+  - **Sound `sqli_prefilter` (`proptest`-verified) + `Referer` fix + `< 4 &` lazy `detect_hpp` + 16-shard `ShardedRateGuard` + `inspect_request_checked`**: saturated `/_haldir/check` UDS `8t` `60,139 -> 68,521 req/s` (**`+13.9%`**), `64t` `59,828 -> 67,747 req/s` (**`+13.2%`**), mixed 90%/10% attacks `61,356 -> 70,704 req/s` (**`+15.2%`**, `p99 -43.6%`), hardware cache-misses **`8.24% -> 4.00%`**, `sqli_lexer::scan_context` `4.96% -> 0%`.
+  - **Bounded 60s `BaitCache` (`<= 256` entries, `X-Request-Id` strictly unique) + zero-DOM `json_canary.rs`**: `allow_response_with_bait` CPU `4.88% -> 1.95%` (`-60.0%`), 16 KiB HTML solo Web Canary `20,919 -> 26,013 req/s` (`+24.4%`).
+  - **SIMD `memchr`/`memchr2` `PassiveOnlySanitizer` + scratch reuse + single-scan `exploit_traps` + `actor_fp` lower path + raw-bytes `resolve_trusted_client_ip` + cookie length skip**: `callgrind` Ir **`735.0M -> 617.0M` (`-16.1%`)**, `heaptrack` allocs **`-9.3%`**, `sanitizer_passive` **`-19.4%`**, `resolve_request_context_with_policy` CPU **`6.20% -> 1.85%` (`-70.2%`)**.
+- **Lesson for Proxmox benchmarks (`shadow_mode` default):** `HaldirConfig` defaults `shadow_mode = true` for `inline` and `forward_auth` unless `shadow_mode = false` is explicitly written in TOML; always assert `403` on probe attacks and verify blocking `WafMode::Block` DLP during live benchmarks.
+
 ## Data-Plane `/_haldir/check` 2× Speedup, Unix Domain Socket & Release PGO (`v0.3.22`)
 
 Controlled Proxmox KVM A/B experiments (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `waf=true` + `exploit_traps=true` + `inject_web_canaries=true`, `VM 906` purged cleanly) delivered **`1.68×`** TCP throughput (`39,957 -> 67,036 req/s`, `p50 1.64 -> 0.98 ms`) and **`1.98×`** via Unix Domain Socket (`79,053 req/s`, `p50 0.832 ms`), with `-1.9 MiB` RSS and `-52%` to `-82%` cache-misses.

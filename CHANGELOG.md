@@ -5,6 +5,34 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.23] - 2027-01-01
+
+Profile-guided inline Response DLP (`3.60×` speedup), Zero-Rule WAF hot-path (`+14%` `/_haldir/check` throughput, `-51%` cache-misses), bounded 60-second stealth bait cache, zero-DOM streaming JSON canary validator, and SIMD `PassiveOnlySanitizer` optimization—verified BEFORE (`v0.3.22`) vs AFTER (`v0.3.23`) on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM (`shadow_mode = false`, full prod config with Landlock `ABI::V5`). Also includes two post-`v0.3.22` fixes (delayed Response DLP 256 B sliding tail holdback and per-node Elasticsearch decoy index variation). Zero `unsafe` in userspace, zero security-invariant regressions.
+
+### Performance (Proxmox KVM `v0.3.22` -> `v0.3.23`, 2 pinned cores, `shadow_mode = false`, full prod)
+
+- **SIMD Response DLP prefilter & zero double-buffering (`crates/haldir-core/src/waf/response_dlp_prefilter.rs`, `crates/haldir-http/src/{response_dlp/mod.rs,discovery_bait.rs,page_bait.rs,stealth_bait.rs}`):**
+  - Replaced 14+ sequential scalar byte-window and line-splitting scans per clean response with a single SlimAVX2/NEON `AhoCorasick` anchor prefilter + `memchr(0)` + `memchr::memmem::find` (exact priority and parity verified across every leak category; Kani-compatible fallback preserved).
+  - Eliminated inline double-buffering and redundant `reqwest::Response` stream re-wrapping via `InspectedUpstream::Buffered(Bytes)` and a single-chunk zero-copy fast path in `buffer_bounded_stream`.
+  - **16 KiB HTML inline — Solo Response DLP (`WafMode::Block`):** `7,471 -> 26,912 req/s` (**`+260.2%` / `3.60×`**, overhead vs pure proxy reduced from `-71.6%` to **`-0.6%`**), `p50` `4.272 -> 1.194 ms`, `p99` `6.080 -> 1.693 ms`.
+  - **16 KiB HTML inline — Full (Response DLP + Web Canary + WAF + Exploit Traps):** `7,158 -> 25,765 req/s` (**`+259.9%` / `3.60×`**), `p50` `4.504 -> 1.246 ms`, `p99` `6.458 -> 1.793 ms` (**`-72.2%`**).
+  - **4 KiB JSON inline — Full (DLP + JSON Canary):** `16,177 -> 21,926 req/s` (**`+35.5%` / `1.36×`**); **POST JSON — Full (WAF body + DLP + Canary):** `15,004 -> 20,574 req/s` (**`+37.1%` / `1.37×`**).
+- **Zero-Rule WAF hot path (`crates/haldir-core/src/waf/{sqli_prefilter.rs,sqli_lexer.rs,header_values.rs,anomaly.rs,mod.rs}`, `crates/haldir-http/src/{rate_guard.rs,zero_rule_waf.rs,auth_check.rs}`):**
+  - Added sound single-pass `sqli_prefilter::has_sqli_trigger` (verified by `proptest` and corpus parity), dropping `sqli_lexer::scan_context` (`4.96%` CPU) and `sqli_shape::cut_off_expression` (`1.09%` CPU) to **`0%`** on clean traffic.
+  - Eliminated redundant `Referer` double-scan on `?` URLs without `%`/`+`, skipped `2.5 KiB` `detect_hpp` stack zero-init when a query has `< 4` `&` bytes, sharded `AdaptiveRateGuard` into 16 canonical-IP shards (`ShardedRateGuard`, exact `MAX_RATE_TRACKED_IPS = 8192` cap preserved), and removed duplicate `is_allowlisted`/`is_path_excluded`/`now_unix_ms` work.
+  - **Saturated `/_haldir/check` (`shadow_mode = false`, 14 headers, full WAF + exploit traps + web canaries):** UDS `8t` `60,139 -> 68,521 req/s` (**`+13.9%`**, `p99 0.214 -> 0.189 ms`), UDS `16t` `58,729 -> 67,324 req/s` (**`+14.6%`**), UDS `64t` `59,828 -> 67,747 req/s` (**`+13.2%`**), TCP `8t/16t/64t` **`+14.2%`–`+14.7%`**, UDS Mixed 90% clean + 10% attacks `61,356 -> 70,704 req/s` (**`+15.2%`**, `p99 2.480 -> 1.399 ms` **`-43.6%`**), hardware cache-misses **`8.24% -> 4.00%`**.
+- **Bounded 60-second stealth bait cache & zero-DOM JSON canary (`crates/haldir-http/src/{bait_cache.rs,json_canary.rs,state.rs}`):**
+  - Cached deterministic `(bucket_60s, path)` `Link` header and already-sanitized `html_suffix_bytes` (`<= 256` entries, 64 shards, auto-invalidated on reload and bucket rotation) while keeping `X-Request-Id` strictly unique per request: `allow_response_with_bait` CPU **`4.88% -> 1.95%` (`-60.0%`)**, 16 KiB HTML solo Web Canary `20,919 -> 26,013 req/s` (**`+24.4%`**).
+  - Replaced `serde_json::Value` DOM parsing in `inject_json_body_canary` with a zero-allocation streaming `Visitor`.
+- **SIMD `PassiveOnlySanitizer`, single-scan `exploit_traps` & request-context fast paths:**
+  - Switched `commands_prefilter`, `url_scan`, and `escape` to `memchr`/`memchr2` + reusable quote-stripping scratch buffer (preserving single `SafeDeceptionPayload(` constructor): `sanitizer_passive` **`24,920 -> 20,089 ns/op` (`-19.4%`)**, `callgrind` total **`735.0M -> 617.0M Ir` (`-16.1%`)**, `heaptrack` total allocs **`67,980 -> 61,680` (`-9.3%`)**.
+  - Batched URI + headers into one `FatAVX2<4>` scan in `exploit_traps` (`232.2 -> 216.3 ns/op`), added zero-case-fold `compute_http_fingerprint_lower_iter` (`actor_fp.rs`) and raw-bytes equality fast path in `resolve_trusted_client_ip` (`resolve_request_context_with_policy` CPU **`6.20% -> 1.85%` / `-70.2%`**), plus length fast-skip in `scan_cookie_header` (`canary_scan_clean` **`115.3 -> 96.6 ns/op` / `-16.2%`**).
+
+### Fixed
+
+- **Delayed Response DLP streaming holdback (`crates/haldir-http/src/response_dlp/stream.rs`):** Held back a 256-byte sliding tail during delayed post-timeout chunk inspection so leak signatures straddling chunk boundaries cannot slip past `inspect_delayed_tail`.
+- **Per-node Elasticsearch decoy fingerprint (`crates/haldir-decoy/src/elastic_data.rs`):** Varied synthetic secrets index bytes and overhead per node to avoid static cross-node fingerprints.
+
 ## [0.3.22] - 2026-12-31
 
 Data-plane `/_haldir/check` throughput doubled (`1.68×` over TCP loopback, `1.98×` over Unix Domain Socket) via profile-guided hot-path optimizations, hardened Unix Domain Socket listener support, and native Profile-Guided Optimization (PGO) in Linux release builds—verified back-to-back on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM with full Zero-Rule WAF, exploit traps, polymorphic web canaries, and Linux Landlock `ABI::V5` enabled. Zero behavior or security-invariant regressions.

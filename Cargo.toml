@@ -22,7 +22,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.22"
+version = "0.3.23"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -96,6 +96,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.memchr]
 opt-level = 3
 
 [profile.release.package.haldir-sentinel]

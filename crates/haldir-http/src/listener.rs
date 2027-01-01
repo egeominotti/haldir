@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{AdaptiveRateGuard, CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState, ScriptProbeGuard};
+use haldir_core::{CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState, ScriptProbeGuard};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
@@ -25,11 +25,11 @@ use crate::reload::{HttpReloadHandle, know_given_aws_keys};
 use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
 use crate::sending::SendRoom;
+use crate::rate_guard::ShardedRateGuard;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState, HttpStateInner};
 use crate::story::Stage;
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 use crate::upstream::{Upstream, build_probe_client, parse_inline_upstream_url};
-
 const CONN_CAP_HEADROOM: usize = 64;
 /// When the machine has no more memory, there are only as many places as with a limit of so much.
 const SHORT_OF_MEMORY: u64 = 512 << 20;
@@ -184,7 +184,7 @@ impl HaldirHttpServer {
             tarpit_chunk_delay: cfg.tarpit_chunk_delay, tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
             max_sessions: cfg.tarpit_max_sessions.max(1),
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
-            mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(Mutex::new(AdaptiveRateGuard::new())),
+            mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(ShardedRateGuard::new()),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
             waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });

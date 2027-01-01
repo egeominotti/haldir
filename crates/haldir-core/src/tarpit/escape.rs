@@ -134,35 +134,38 @@ fn blank_at(tail: &str) -> (Option<char>, usize) {
     }
 }
 
-fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
-    if let Some(pos) = *slot
-        && pos < from
-    {
-        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
-    }
-    *slot
+#[inline]
+fn find_byte_esc(bytes: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(not(kani))]
+    { memchr::memchr(needle, bytes) }
+    #[cfg(kani)]
+    { bytes.iter().position(|&b| b == needle) }
+}
+
+#[inline]
+fn find_bs_or_amp(bytes: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))]
+    { memchr::memchr2(b'\\', b'&', bytes) }
+    #[cfg(kani)]
+    { bytes.iter().position(|&b| b == b'\\' || b == b'&') }
 }
 
 /// Decodes `\t`, `\n`, `\r` and [`BLANK_ENTITIES`]. The result is checked in addition to the text
 /// it came from, so decoding a blank can add a finding but never hide one.
 fn decode_blanks_from(
     input: &str,
-    mut next_bs: Option<usize>,
-    mut next_amp: Option<usize>,
+    next_bs: Option<usize>,
+    next_amp: Option<usize>,
 ) -> Option<String> {
-    if next_bs.is_none() && next_amp.is_none() {
-        return None;
-    }
+    let first = match (next_bs, next_amp) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let bytes = input.as_bytes();
     let mut out: Option<String> = None;
-    let (mut copied, mut idx) = (0usize, 0usize);
-    while let Some(pos) = match (
-        next_cached(input, '\\', idx, &mut next_bs),
-        next_cached(input, '&', idx, &mut next_amp),
-    ) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    } {
-        idx = pos;
+    let (mut copied, mut idx) = (0usize, first);
+    loop {
         let (decoded, len) = blank_at(input.get(idx..).unwrap_or(""));
         let next = idx.saturating_add(len);
         if let Some(ch) = decoded {
@@ -171,7 +174,8 @@ fn decode_blanks_from(
             buf.push(ch);
             copied = next;
         }
-        idx = next;
+        let Some(rel) = find_bs_or_amp(bytes.get(next..).unwrap_or(&[])) else { break };
+        idx = next.saturating_add(rel);
     }
     if let Some(buf) = out.as_mut() {
         buf.push_str(input.get(copied..).unwrap_or(""));
@@ -183,7 +187,8 @@ pub(super) fn check_normalized_views<E>(
     lower: &str,
     mut check: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<(), E> {
-    let (bs0, amp0) = (lower.find('\\'), lower.find('&'));
+    let bytes = lower.as_bytes();
+    let (bs0, amp0) = (find_byte_esc(bytes, b'\\'), find_byte_esc(bytes, b'&'));
     if bs0.is_none() && amp0.is_none() {
         return Ok(());
     }
@@ -197,7 +202,8 @@ pub(super) fn check_normalized_views<E>(
         if has_amp
             && let Some(decoded) = decode_html_entities_lenient_lower(&current)
         {
-            let (d_bs, d_amp) = (decoded.find('\\'), decoded.find('&'));
+            let db = decoded.as_bytes();
+            let (d_bs, d_amp) = (find_byte_esc(db, b'\\'), find_byte_esc(db, b'&'));
             check(&decoded)?;
             if let Some(blanks) = decode_blanks_from(&decoded, d_bs, d_amp) {
                 check(&blanks)?;
@@ -210,7 +216,8 @@ pub(super) fn check_normalized_views<E>(
         if has_bs
             && let Some(next) = decode_escapes_once(&current)
         {
-            let (n_bs, n_amp) = (next.find('\\'), next.find('&'));
+            let nb = next.as_bytes();
+            let (n_bs, n_amp) = (find_byte_esc(nb, b'\\'), find_byte_esc(nb, b'&'));
             check(&next)?;
             if let Some(blanks) = decode_blanks_from(&next, n_bs, n_amp) {
                 check(&blanks)?;

@@ -14,6 +14,7 @@ mod nosqli_value;
 mod path_text;
 mod response_dlp;
 mod response_dlp_pem;
+mod response_dlp_prefilter;
 mod script_probe;
 mod shell_lexer;
 mod shell_run;
@@ -21,6 +22,7 @@ mod shell_words;
 mod sqli_dialect;
 mod sqli_grammar;
 mod sqli_lexer;
+mod sqli_prefilter;
 mod sqli_probes;
 mod sqli_shape;
 mod sqli_stacked;
@@ -42,14 +44,9 @@ use crate::policy::WafConfig;
 
 pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
 pub use json_body::opens_json;
-pub use login_guard::{
-    LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission,
-};
+pub use login_guard::{LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission};
 pub use response_dlp::{ResponseLeakFinding, ResponseLeakKind, inspect_response_leak};
-pub use script_probe::{
-    MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, is_inline_404_probe_path, is_probeable_script_path,
-    script_probe_path_hash, script_probe_slot,
-};
+pub use script_probe::{MAX_SCRIPT_PROBE_IPS, ScriptProbeGuard, is_inline_404_probe_path, is_probeable_script_path, script_probe_path_hash, script_probe_slot};
 pub use static_asset::is_clean_static_asset_request;
 
 #[cfg(kani)]
@@ -153,6 +150,11 @@ pub fn inspect_request(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafF
     if !cfg.enabled || is_path_excluded(req.path, &cfg.exclude_paths) {
         return None;
     }
+    inspect_request_checked(cfg, req)
+}
+
+/// Like [`inspect_request`], when the caller has already verified `cfg.enabled` and `!is_path_excluded`.
+pub fn inspect_request_checked(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafFinding> {
     let mut stack = [0u8; STACK_DECODE_BYTES];
     let mut scratch = Vec::new();
 
@@ -183,19 +185,13 @@ pub fn inspect_request(cfg: &WafConfig, req: &WafRequestView<'_>) -> Option<WafF
 }
 
 fn is_suspicious_key(k: &[u8]) -> bool {
-    k.iter().any(|&b| {
-        matches!(b, b'\'' | b'"' | b'<' | b';' | b'$' | b'`' | b'|' | b'(' | b'%' | b'[')
-    })
+    k.iter().any(|&b| matches!(b, b'\'' | b'"' | b'<' | b';' | b'$' | b'`' | b'|' | b'(' | b'%' | b'['))
 }
 
 /// Finds an operator in the name of a parameter, which need not have a value: `user[$ne]`.
 fn inspect_name(
-    cfg: &WafConfig,
-    seg: &[u8],
-    limit: usize,
-    location: &'static str,
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
+    cfg: &WafConfig, seg: &[u8], limit: usize, location: &'static str,
+    stack: &mut [u8; STACK_DECODE_BYTES], scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
     let name = seg.split(|&b| b == b'=').next().unwrap_or(seg);
     if !cfg.syntactic_nosqli || !is_suspicious_key(name) { return None; }
@@ -204,12 +200,8 @@ fn inspect_name(
 }
 
 fn inspect_kv_segment(
-    cfg: &WafConfig,
-    seg: &[u8],
-    limit: usize,
-    location: &'static str,
-    stack: &mut [u8; STACK_DECODE_BYTES],
-    scratch: &mut Vec<u8>,
+    cfg: &WafConfig, seg: &[u8], limit: usize, location: &'static str,
+    stack: &mut [u8; STACK_DECODE_BYTES], scratch: &mut Vec<u8>,
 ) -> Option<WafFinding> {
     if let Some(f) = inspect_name(cfg, seg, limit, location, stack, scratch) {
         return Some(f);

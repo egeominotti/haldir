@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use axum::http::header::USER_AGENT;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use haldir_core::actor::compute_http_fingerprint_iter;
+use haldir_core::actor::compute_http_fingerprint_lower_iter;
 use haldir_core::{
     ActorKey, DeploymentMode, HaldirConfig, canonical_ip, ipv6_prefix_cidr_for_ip,
     parse_forwarded_ip, validate_ja4_trusted,
@@ -152,7 +152,7 @@ fn compute_http_fingerprint_lazy(
     } else {
         None
     };
-    compute_http_fingerprint_iter(HeaderNames(headers), ua, ja4)
+    compute_http_fingerprint_lower_iter(HeaderNames(headers), ua, ja4)
 }
 
 pub(crate) fn resolve_fingerprint_hex(
@@ -171,6 +171,15 @@ pub(crate) fn resolve_fingerprint_hex(
     String::from_utf8(out.to_vec()).unwrap_or_default()
 }
 
+fn single_trimmed_header_bytes<'a>(hdr: &HeaderName, headers: &'a HeaderMap) -> Option<&'a [u8]> {
+    let mut iter = headers.get_all(hdr).iter();
+    let only = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    Some(only.as_bytes().trim_ascii())
+}
+
 /// The visitor as the proxy names him: in `http.client_ip_header`, or else in the first of the headers that is there.
 /// A proxy that sets one of them and passes on the others lets the visitor choose, so it is told when they differ.
 fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: IpAddr) -> Option<IpAddr> {
@@ -180,12 +189,28 @@ fn resolve_trusted_client_ip(headers: &HeaderMap, policy: &HaldirConfig, proxy: 
     if let Some(only) = policy.http.client_ip_header.as_deref() {
         return CLIENT_IP_HEADER_NAMES.iter().find(|&&(label, _)| label.eq_ignore_ascii_case(only)).and_then(named_in)?.1;
     }
-    let mut named = CLIENT_IP_HEADER_NAMES.iter().filter_map(named_in);
-    let (believed, client) = named.next()?;
-    if let Some((other, _)) = named.find(|(_, other)| *other != client) {
-        warn_client_ip_headers_differ(proxy, believed, other);
+    let mut believed = None::<(&'static str, Option<IpAddr>, Option<&[u8]>)>;
+    for entry in &CLIENT_IP_HEADER_NAMES {
+        let (label, ref hdr) = *entry;
+        let single = single_trimmed_header_bytes(hdr, headers);
+        if let Some((believed_label, client, first_raw)) = believed {
+            if let (Some(raw), Some(other_raw)) = (first_raw, single)
+                && raw == other_raw
+            {
+                continue;
+            }
+            if let Some(other) = client_named_in(label, hdr, headers, &policy.trusted_proxies)
+                && other != client
+            {
+                warn_client_ip_headers_differ(proxy, believed_label, label);
+                break;
+            }
+        } else if let Some(client) = client_named_in(label, hdr, headers, &policy.trusted_proxies) {
+            let clean_raw = single.filter(|b| !b.contains(&b','));
+            believed = Some((label, client, clean_raw));
+        }
     }
-    client
+    believed?.1
 }
 
 /// Whom this header names. `None` if it is missing, and `Some(None)` if it is there and names nobody.

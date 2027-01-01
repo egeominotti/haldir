@@ -29,9 +29,7 @@ pub(super) fn detect_private_key_pem(body: &[u8]) -> Option<&'static str> {
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    (!needle.is_empty() && haystack.len() >= needle.len())
-        .then(|| haystack.windows(needle.len()).position(|w| w == needle))
-        .flatten()
+    super::response_dlp_prefilter::find_bytes_fast(haystack, needle)
 }
 
 /// The text after each occurrence of `needle`, up to the next one.

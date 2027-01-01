@@ -229,10 +229,19 @@ fn contains_env_pipe(haystack: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 pub(super) fn check_forbidden_patterns(lower: &str) -> Result<(), SanitizerViolation> {
+    let mut scratch = (String::new(), String::new());
+    check_forbidden_patterns_with_scratch(lower, &mut scratch)
+}
+
+pub(super) fn check_forbidden_patterns_with_scratch(
+    lower: &str,
+    scratch: &mut (String, String),
+) -> Result<(), SanitizerViolation> {
     check_forbidden_direct(lower)?;
-    if let Some(unquoted) = commands_prefilter::strip_token_quote_pairs(lower) {
-        check_forbidden_direct(&unquoted)?;
+    if let Some(unquoted) = commands_prefilter::strip_token_quote_pairs_into(lower, &mut scratch.0, &mut scratch.1) {
+        check_forbidden_direct(unquoted)?;
     }
     Ok(())
 }

@@ -157,7 +157,7 @@ fn check_scheme_urls(
     let bytes = lower.as_bytes();
     let mut tail = AuthorityTail::default();
     let mut offset = 0usize;
-    while let Some(rel) = lower.get(offset..).and_then(|s| s.find(':')) {
+    while let Some(rel) = find_colon(bytes.get(offset..).unwrap_or(&[])) {
         let colon_idx = offset.saturating_add(rel);
         let after_colon = colon_idx.saturating_add(1);
         let Some((scheme, start)) = match_scheme_before_colon(bytes, colon_idx) else {
@@ -238,22 +238,23 @@ fn check_scheme_urls(
     Ok(())
 }
 
-fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
-    if let Some(pos) = *slot && pos < from {
-        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
-    }
-    *slot
+#[inline]
+fn find_colon(bytes: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))] { memchr::memchr(b':', bytes) }
+    #[cfg(kani)] { bytes.iter().position(|&b| b == b':') }
+}
+
+#[inline]
+fn find_slash(bytes: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))] { memchr::memchr2(b'/', b'\\', bytes) }
+    #[cfg(kani)] { bytes.iter().position(|&b| b == b'/' || b == b'\\') }
 }
 
 fn check_protocol_relative_urls(lower: &str, allowed: Option<&ParsedOrigin<'_>>) -> Result<(), SanitizerViolation> {
-    let (mut next_fs, mut next_bs) = (lower.find('/'), lower.find('\\'));
-    if next_fs.is_none() && next_bs.is_none() { return Ok(()); }
     let bytes = lower.as_bytes();
     let mut i = 0usize;
-    while let Some(start) = match (next_cached(lower, '/', i, &mut next_fs), next_cached(lower, '\\', i, &mut next_bs)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    } {
+    while let Some(rel) = find_slash(bytes.get(i..).unwrap_or(&[])) {
+        let start = i.saturating_add(rel);
         if !bytes.get(start.saturating_add(1)).copied().is_some_and(|n| is_slash_sep(n) || is_url_ignorable_ws(n)) {
             i = start.saturating_add(1);
             continue;

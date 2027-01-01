@@ -16,6 +16,7 @@ use haldir_core::{
 use crate::invented::OfTheApp;
 use crate::bound_body::permit_bound_body;
 use crate::inline_permit::InlinePermit;
+pub(crate) use crate::json_canary::{finish_json_canary_bytes, handle_inline_json_canary};
 use crate::request_id::request_id;
 use crate::state::CachedWebBait;
 
@@ -41,6 +42,14 @@ pub struct StealthHeaderBait {
     pub link_header_value: Option<HeaderValue>, pub request_id_header_value: Option<HeaderValue>,
 }
 
+/// Lightweight HTML page bait (reuses 60s cached `Link` + pre-sanitized HTML suffix, fresh `X-Request-Id`).
+#[derive(Debug, Clone)]
+pub(crate) struct HtmlPageBait {
+    pub(crate) link_header_value: Option<HeaderValue>,
+    pub(crate) request_id_header_value: Option<HeaderValue>,
+    pub(crate) html_suffix_bytes: Bytes,
+}
+
 /// Core polymorphic web-bait bundle for JSON callers (skips HTML suffix and JSON-LD generation).
 #[derive(Debug, Clone)]
 pub(crate) struct PolymorphicCoreBait {
@@ -62,17 +71,44 @@ fn build_link_header_value(prefix: &str, rel: &str, token: &[u8]) -> Option<Head
     HeaderValue::from_bytes(stack.get(..at)?).ok()
 }
 
-/// Mints only the `Link` and `X-Request-Id` headers, with the folder and the relation that `web` has ready.
+/// Mints only the `Link` and `X-Request-Id` headers, caching the deterministic 60-second `Link`
+/// per `(bucket, path)` while keeping `X-Request-Id` strictly unique per request.
 pub(crate) fn mint_stealth_headers(
     node_secret: &[u8; 32], engine: &CanaryEngine, web: &CachedWebBait, path: &str, now_ms: u64,
 ) -> StealthHeaderBait {
-    let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, polymorphic_time_bucket(now_ms));
-    let Some(tb) = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE) else {
-        return StealthHeaderBait { link_header_value: None, request_id_header_value: None };
-    };
-    StealthHeaderBait {
-        link_header_value: build_link_header_value(&web.bait_prefix, web.link_rel, &tb),
+    let bucket = polymorphic_time_bucket(now_ms);
+    let link_header_value = web.poly_cache.get_or_mint_link(path, bucket, || {
+        let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, bucket);
+        let tb = engine.mint_stateless_bytes(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE)?;
+        build_link_header_value(&web.bait_prefix, web.link_rel, &tb)
+    });
+    let request_id_header_value = link_header_value.as_ref().and_then(|_| request_id(node_secret));
+    StealthHeaderBait { link_header_value, request_id_header_value }
+}
+
+/// Mints or reuses the 60-second cached `(Link, sanitized HTML suffix)` for an inline HTML page,
+/// always generating a fresh per-request `X-Request-Id`.
+pub(crate) fn mint_html_page_bait(
+    node_secret: &[u8; 32], engine: &CanaryEngine, web: &CachedWebBait, path: &str, now_ms: u64,
+) -> HtmlPageBait {
+    let bucket = polymorphic_time_bucket(now_ms);
+    let (link_header_value, html_suffix_bytes) = web.poly_cache.get_or_mint_html(path, bucket, || {
+        let sem_id = derive_polymorphic_canary_id(node_secret, "web-bait-poly", path, bucket);
+        let api_id = derive_polymorphic_canary_id(node_secret, "json-ld-poly", path, bucket);
+        let token = engine.mint_stateless(CanaryKind::SemanticNonce, sem_id, DEFAULT_HTTP_SEMANTIC_SCOPE);
+        let json_ld_api_key = engine.mint_stateless(CanaryKind::ApiKey, api_id, DEFAULT_HTTP_API_KEY_SCOPE);
+        let stealth_path = format_stealth_bait_path(&web.bait_prefix, &token);
+        let link = build_link_header_value(&web.bait_prefix, web.link_rel, token.as_bytes());
+        let html_comment = format_stealth_html_comment(node_secret, &token, &stealth_path);
+        let suffix = build_stealth_html_suffix(
+            node_secret, &html_comment, &stealth_path, &json_ld_api_key, &web.allowed_origin,
+        );
+        (link, suffix)
+    });
+    HtmlPageBait {
+        link_header_value,
         request_id_header_value: request_id(node_secret),
+        html_suffix_bytes,
     }
 }
 
@@ -182,83 +218,60 @@ pub(crate) fn strip_body_validators(headers: &mut HeaderMap) {
     headers.remove(&HEADER_REPR_DIGEST);
 }
 
-/// Attaches standard `Link` + `X-Request-Id` headers, clears `Content-Length` and entity validators,
-/// and returns the sanitized polymorphic HTML suffix bytes.
-pub(crate) fn inject_html_canary(bait: &PolymorphicWebBait, out_headers: &mut HeaderMap) -> Bytes {
-    attach_stealth_headers(
-        out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(),
-    );
+pub(crate) fn inject_html_canary_parts(
+    link_hv: Option<&HeaderValue>, req_id_hv: Option<&HeaderValue>, html_suffix: &Bytes, out_headers: &mut HeaderMap,
+) -> Bytes {
+    attach_stealth_headers(out_headers, link_hv, req_id_hv);
     out_headers.remove(CONTENT_LENGTH);
     strip_body_validators(out_headers);
-    bait.html_suffix_bytes.clone()
-}
-
-/// Appends an object with the token and the path of the bait to top-level JSON objects that do not already have a member of that
-/// name. How it and its members are called depends on the node. Validated through [`PassiveOnlySanitizer::sanitize`].
-pub(crate) fn inject_json_body_canary(
-    buf: &[u8], bait: &PolymorphicCoreBait, allowed_origin: &str,
-) -> Option<String> {
-    let text = std::str::from_utf8(buf).ok()?;
-    // Parsed to check it only: writing it out again would round numbers and reorder keys.
-    let serde_json::Value::Object(map) = serde_json::from_str(text).ok()? else { return None; };
-    let [name, id, path] = bait.json_names;
-    if map.contains_key(name) {
-        return None;
-    }
-    let head = text.trim_end().strip_suffix('}')?;
-    let sep = if map.is_empty() { "" } else { "," };
-    let trace = serde_json::json!({ id: bait.token, path: bait.stealth_path });
-    let raw = format!("{head}{sep}\"{name}\":{trace}}}");
-    let safe = PassiveOnlySanitizer::sanitize(&raw, allowed_origin).ok()?;
-    Some(safe.as_str().to_owned())
+    html_suffix.clone()
 }
 
 pub(crate) enum BufferOutcome<S> {
-    Complete(Vec<u8>),
+    Complete(Bytes),
     Passthrough { prefix: Vec<u8>, rest: S },
     StreamErr { prefix: Vec<u8>, err: reqwest::Error },
 }
 
 pub(crate) async fn buffer_bounded_stream<S: Stream<Item = Result<Bytes, reqwest::Error>>>(
-    mut stream: Pin<Box<S>>, max_bytes: usize, timeout: Duration,
+    mut stream: Pin<Box<S>>, max_bytes: usize, timeout: Duration, hint_bytes: Option<usize>,
 ) -> BufferOutcome<Pin<Box<S>>> {
-    let (mut buf, deadline) = (Vec::new(), tokio::time::Instant::now() + timeout);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut first: Option<Bytes> = None;
+    let mut buf: Option<Vec<u8>> = None;
     loop {
         match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
-                buf.extend_from_slice(&chunk);
-                if buf.len() > max_bytes { return BufferOutcome::Passthrough { prefix: buf, rest: stream }; }
+                if chunk.is_empty() { continue; }
+                if let Some(vec) = buf.as_mut() {
+                    vec.extend_from_slice(&chunk);
+                    if vec.len() > max_bytes { return BufferOutcome::Passthrough { prefix: std::mem::take(vec), rest: stream }; }
+                } else if let Some(prev) = first.take() {
+                    let needed = prev.len().saturating_add(chunk.len());
+                    let cap = hint_bytes.map_or(needed, |h| h.min(max_bytes).max(needed));
+                    let mut vec = Vec::with_capacity(cap);
+                    vec.extend_from_slice(&prev);
+                    vec.extend_from_slice(&chunk);
+                    if vec.len() > max_bytes { return BufferOutcome::Passthrough { prefix: vec, rest: stream }; }
+                    buf = Some(vec);
+                } else if chunk.len() > max_bytes {
+                    return BufferOutcome::Passthrough { prefix: chunk.to_vec(), rest: stream };
+                } else {
+                    first = Some(chunk);
+                }
             }
-            Ok(Some(Err(err))) => return BufferOutcome::StreamErr { prefix: buf, err },
-            Ok(None) => return BufferOutcome::Complete(buf),
-            Err(_) => return BufferOutcome::Passthrough { prefix: buf, rest: stream },
-        }
-    }
-}
-
-/// Buffers up to `MAX_INLINE_JSON_CANARY_BYTES` (256 KiB) with a 5s timeout, injecting the bait
-/// into JSON objects or failing open to the untouched upstream stream/bytes.
-pub(crate) async fn handle_inline_json_canary(
-    status: StatusCode, upstream: reqwest::Response, mut out_headers: HeaderMap,
-    bait: PolymorphicCoreBait, allowed_origin: String, permit: InlinePermit,
-) -> Response {
-    let json = buffer_bounded_stream(Box::pin(upstream.bytes_stream()), MAX_INLINE_JSON_CANARY_BYTES, JSON_CANARY_BUFFER_TIMEOUT);
-    let json = match permit.unless_reclaimed(json).await { Ok(json) => json, Err(busy) => return busy };
-    match json {
-        BufferOutcome::Passthrough { prefix, rest } => {
-            stream_upstream(status, out_headers, Some(Bytes::from(prefix)), rest, permit)
-        }
-        BufferOutcome::StreamErr { prefix, err } => stream_upstream(
-            status, out_headers, Some(Bytes::from(prefix)),
-            futures_util::stream::once(async move { Err(err) }), permit,
-        ),
-        BufferOutcome::Complete(buf) => {
-            let body = if let Some(decorated) = inject_json_body_canary(&buf, &bait, &allowed_origin) {
-                out_headers.insert(CONTENT_LENGTH, HeaderValue::from(decorated.len()));
-                strip_body_validators(&mut out_headers);
-                Bytes::from(decorated)
-            } else { Bytes::from(buf) };
-            stream_upstream(status, out_headers, Some(body), futures_util::stream::empty(), permit)
+            Ok(Some(Err(err))) => {
+                let prefix = buf.unwrap_or_else(|| first.map_or_else(Vec::new, |b| b.to_vec()));
+                return BufferOutcome::StreamErr { prefix, err };
+            }
+            Ok(None) => {
+                let out = buf.map(Bytes::from).or(first).unwrap_or_default();
+                return BufferOutcome::Complete(out);
+            }
+            Err(_) => {
+                let prefix = buf.unwrap_or_else(|| first.map_or_else(Vec::new, |b| b.to_vec()));
+                return BufferOutcome::Passthrough { prefix, rest: stream };
+            }
         }
     }
 }

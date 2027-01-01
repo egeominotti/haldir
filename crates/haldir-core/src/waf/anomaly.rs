@@ -57,7 +57,8 @@ pub fn detect_protocol_anomaly(req: &WafRequestView<'_>) -> Option<WafFinding> {
 
 fn detect_hpp(raw_q: &str) -> Option<WafFinding> {
     let q = raw_q.strip_prefix('?').unwrap_or(raw_q);
-    if q.is_empty() {
+    // Both HPP rules need >= 5 params (>= 4 '&' separators); skip 2.5 KiB stack init on normal queries.
+    if q.is_empty() || !has_at_least_four_amps(q.as_bytes()) {
         return None;
     }
     let mut param_count = 0usize;
@@ -96,6 +97,17 @@ fn detect_hpp(raw_q: &str) -> Option<WafFinding> {
         }
     }
     None
+}
+
+fn has_at_least_four_amps(bytes: &[u8]) -> bool {
+    #[cfg(not(kani))]
+    {
+        memchr::memchr_iter(b'&', bytes).nth(3).is_some()
+    }
+    #[cfg(kani)]
+    {
+        bytes.iter().filter(|&&b| b == b'&').take(4).count() >= 4
+    }
 }
 
 fn has_modern_browser_token(ua: &str, prefix: &str) -> bool {
@@ -164,6 +176,7 @@ pub(super) const fn is_window_over(start_ms: u64, now_ms: u64, length_ms: u64) -
 }
 
 /// Returns `true` when inserting an untracked canonical IP must evict an existing bucket first.
+#[cfg(kani)]
 pub(super) const fn needs_eviction(tracked_ips: usize, key_present: bool) -> bool {
     !key_present && tracked_ips >= MAX_RATE_TRACKED_IPS
 }
@@ -194,15 +207,31 @@ pub(super) fn record_rate_bucket_hit(bucket: &mut RateBucket, now_ms: u64, limit
 }
 
 /// Pure Sans-IO, memory-bounded per-IP 60-second sliding-window L7 rate guard.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AdaptiveRateGuard {
     buckets: HashMap<IpAddr, RateBucket>,
+    max_tracked_ips: usize,
+}
+
+impl Default for AdaptiveRateGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AdaptiveRateGuard {
     /// Creates an empty rate guard bounded at [`MAX_RATE_TRACKED_IPS`] distinct IPs.
     pub fn new() -> Self {
-        Self { buckets: HashMap::new() }
+        Self { buckets: HashMap::new(), max_tracked_ips: MAX_RATE_TRACKED_IPS }
+    }
+
+    /// Creates an empty rate guard with an explicit per-instance cap (`1..=MAX_RATE_TRACKED_IPS`),
+    /// allowing sharded callers to enforce the exact [`MAX_RATE_TRACKED_IPS`] global bound.
+    pub fn with_max_tracked_ips(max_tracked_ips: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            max_tracked_ips: max_tracked_ips.clamp(1, MAX_RATE_TRACKED_IPS),
+        }
     }
 
     /// Returns the number of currently tracked canonical client IPs.
@@ -218,7 +247,7 @@ impl AdaptiveRateGuard {
             return false;
         }
         let key = canonical_ip(ip);
-        if needs_eviction(self.buckets.len(), self.buckets.contains_key(&key)) {
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= self.max_tracked_ips {
             self.evict_for_capacity(now_ms);
         }
         let bucket = self.buckets.entry(key).or_insert_with(|| RateBucket::new(now_ms));
@@ -229,7 +258,7 @@ impl AdaptiveRateGuard {
         let expire_after = RATE_WINDOW_MS.saturating_mul(2);
         self.buckets
             .retain(|_, b| !is_window_over(b.window_start_ms, now_ms, expire_after));
-        if self.buckets.len() >= MAX_RATE_TRACKED_IPS
+        if self.buckets.len() >= self.max_tracked_ips
             && let Some(oldest_ip) = self
                 .buckets
                 .iter()

@@ -10,7 +10,7 @@ use futures_util::{StreamExt as _, stream};
 use tokio::time::{Instant, timeout_at};
 
 use crate::inline_permit::InlinePermit;
-use crate::stealth_bait::{PolymorphicWebBait, attach_stealth_headers, inject_html_canary, stream_upstream};
+use crate::stealth_bait::{HtmlPageBait, attach_stealth_headers, inject_html_canary_parts, stream_upstream};
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 /// Blank lines before a page come from templates. Whoever sends more than this is left alone.
@@ -22,7 +22,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct HtmlAnswer {
     pub(crate) upstream: reqwest::Response,
     pub(crate) out_headers: HeaderMap,
-    pub(crate) bait: PolymorphicWebBait,
+    pub(crate) bait: HtmlPageBait,
     pub(crate) permit: InlinePermit,
 }
 
@@ -50,6 +50,20 @@ fn starts_page(start: &[u8]) -> Option<bool> {
     (!may_follow).then_some(false)
 }
 
+/// Synchronously finishes an already-buffered HTML body (zero async timer / stream re-wrapping).
+pub(crate) fn finish_html_buffered(
+    status: StatusCode, mut out_headers: HeaderMap, buf: Bytes, bait: &HtmlPageBait, permit: InlinePermit,
+) -> Response {
+    if starts_page(&buf) == Some(true) {
+        let suffix = inject_html_canary_parts(
+            bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(), &bait.html_suffix_bytes, &mut out_headers,
+        );
+        return stream_upstream(status, out_headers, Some(buf), stream::iter([Ok(suffix)]), permit);
+    }
+    attach_stealth_headers(&mut out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());
+    stream_upstream(status, out_headers, Some(buf), stream::empty(), permit)
+}
+
 /// Adds the bait if the answer is a page, and passes on anything else with the body that it has.
 pub(crate) async fn finish_html(status: StatusCode, answer: HtmlAnswer) -> Response {
     let HtmlAnswer { upstream, mut out_headers, bait, permit } = answer;
@@ -67,7 +81,9 @@ pub(crate) async fn finish_html(status: StatusCode, answer: HtmlAnswer) -> Respo
     };
     let (is_page, broken) = match permit.unless_reclaimed(look).await { Ok(seen) => seen, Err(busy) => return busy };
     if is_page {
-        let suffix = inject_html_canary(&bait, &mut out_headers);
+        let suffix = inject_html_canary_parts(
+            bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref(), &bait.html_suffix_bytes, &mut out_headers,
+        );
         return stream_upstream(status, out_headers, Some(start), rest.chain(stream::iter([Ok(suffix)])), permit);
     }
     attach_stealth_headers(&mut out_headers, bait.link_header_value.as_ref(), bait.request_id_header_value.as_ref());

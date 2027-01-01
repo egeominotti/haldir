@@ -16,6 +16,7 @@ blake3 = { workspace = true }
 haldir-sentinel-proto = { path = "../haldir-sentinel-proto" }
 hmac = { workspace = true }
 ipnet = { workspace = true, features = ["serde"] }
+memchr = { version = "2", default-features = false, features = ["std"] }
 rand_chacha = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

@@ -7,8 +7,8 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
-    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView, inspect_request,
-    is_clean_static_asset_request, is_path_excluded,
+    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView,
+    inspect_request_checked, is_clean_static_asset_request, is_path_excluded,
     is_suspicious_secret_path, script_probe_path_hash, script_probe_slot,
 };
 
@@ -57,9 +57,13 @@ pub(crate) struct Counted {
 pub(crate) fn maybe_handle_check_waf_pairs(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, raw_path: &str,
     query: Option<&str>, pairs: &[(&str, &str)], tarpit_status: StatusCode, counted: &Counted,
+    now_ms: u64, allowlisted: bool,
 ) -> Option<Response> {
+    if allowlisted {
+        return None;
+    }
     let finding = detect_waf_finding_pairs(
-        state, policy, ctx, method, raw_path, query, pairs, None, false, counted,
+        state, policy, ctx, method, raw_path, query, pairs, None, false, counted, now_ms,
     )?;
     let mode = apply_waf_finding(state, policy, ctx, raw_path, finding);
     count_waf_decision(mode);
@@ -197,11 +201,12 @@ fn detect_waf_finding(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
     query: Option<&str>, headers: &HeaderMap, body: Option<&[u8]>, is_http10: bool, counted: &Counted,
 ) -> Option<WafFinding> {
-    if !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(path, &policy.waf.exclude_paths) {
+    if !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) {
         return None;
     }
+    let now_ms = now_unix_ms();
     with_readable_pairs(headers, |pairs| {
-        detect_waf_finding_pairs(state, policy, ctx, method, path, query, pairs, body, is_http10, counted)
+        detect_waf_finding_pairs(state, policy, ctx, method, path, query, pairs, body, is_http10, counted, now_ms)
     })
 }
 
@@ -209,8 +214,9 @@ fn detect_waf_finding(
 fn detect_waf_finding_pairs(
     state: &HttpState, policy: &HaldirConfig, ctx: &RequestContext, method: &str, path: &str,
     query: Option<&str>, pairs: &[(&str, &str)], body: Option<&[u8]>, is_http10: bool, counted: &Counted,
+    now_ms: u64,
 ) -> Option<WafFinding> {
-    if !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(path, &policy.waf.exclude_paths) {
+    if !policy.waf.enabled || is_path_excluded(path, &policy.waf.exclude_paths) {
         return None;
     }
     // Behind a trusted proxy this is the version of the proxy's own request, not the visitor's.
@@ -228,7 +234,7 @@ fn detect_waf_finding_pairs(
     }
     let hdr_slice: &mut [(&str, &str)] = if !overflow.is_empty() { &mut overflow } else { stack_hdrs.get_mut(..stack_len).unwrap_or(&mut []) };
     let inspect = |hdrs: &[(&str, &str)]| {
-        inspect_request(&policy.waf, &WafRequestView { method, path, query, headers: hdrs, body, is_http10 })
+        inspect_request_checked(&policy.waf, &WafRequestView { method, path, query, headers: hdrs, body, is_http10 })
     };
     if let Some(finding) = inspect(hdr_slice) { return Some(finding); }
     // The body is read by its first type. Some backends go by the last one (WSGI), so it is read by that as well.
@@ -258,7 +264,7 @@ fn detect_waf_finding_pairs(
                 .check_and_record(
                     client_net(policy, ctx.client_ip),
                     slot,
-                    now_unix_ms(),
+                    now_ms,
                     policy.waf.script_probe_threshold,
                 );
             if exceeded {
@@ -278,16 +284,12 @@ fn detect_waf_finding_pairs(
         && !is_clean_static_asset_request(method, path, query)
         && !counted.rate.replace(true)
     {
-        let exceeded = state
-            .waf_rate_guard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .check_and_record(client_net(policy, ctx.client_ip), now_unix_ms(), policy.waf.rate_limit_rpm);
+        let exceeded = state.waf_rate_guard.check_and_record(
+            client_net(policy, ctx.client_ip), now_ms, policy.waf.rate_limit_rpm,
+        );
         if exceeded {
             return Some(WafFinding {
-                kind: WafFindingKind::AdaptiveRateLimit,
-                fingerprint: RATE_FINGERPRINT,
-                location: "rate_guard",
+                kind: WafFindingKind::AdaptiveRateLimit, fingerprint: RATE_FINGERPRINT, location: "rate_guard",
             });
         }
     }

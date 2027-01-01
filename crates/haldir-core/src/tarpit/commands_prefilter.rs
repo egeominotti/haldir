@@ -101,81 +101,111 @@ fn is_cmd_sep(b: u8) -> bool {
     matches!(b, b'\n' | b'\r' | b';' | b'|' | b'&')
 }
 
-fn next_cached(input: &str, needle: char, from: usize, slot: &mut Option<usize>) -> Option<usize> {
-    if let Some(pos) = *slot
-        && pos < from
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(not(kani))]
     {
-        *slot = input.get(from..).and_then(|t| t.find(needle)).map(|r| from.saturating_add(r));
+        memchr::memchr(needle, haystack)
     }
-    *slot
+    #[cfg(kani)]
+    {
+        haystack.iter().position(|&b| b == needle)
+    }
 }
 
-fn strip_token_quote_pairs_once(input: &str) -> Option<(String, bool)> {
-    let (mut next_sq, mut next_dq) = (input.find('\''), input.find('"'));
-    if next_sq.is_none() && next_dq.is_none() {
-        return None;
+#[inline]
+fn find_any_quote(haystack: &[u8]) -> Option<usize> {
+    #[cfg(not(kani))]
+    {
+        memchr::memchr2(b'\'', b'"', haystack)
     }
+    #[cfg(kani)]
+    {
+        haystack.iter().position(|&b| b == b'\'' || b == b'"')
+    }
+}
+
+/// Strips one layer of balanced `'`/`"` quote pairs within each command segment into `out`.
+/// Returns `(changed, saw_inner_quote)`.
+fn strip_token_quote_pairs_once_into(input: &str, out: &mut String) -> (bool, bool) {
     let bytes = input.as_bytes();
-    let mut out: Option<String> = None;
+    let Some(mut open_idx) = find_any_quote(bytes) else {
+        return (false, false);
+    };
+    out.clear();
+    let mut changed = false;
     let mut saw_inner_quote = false;
-    let (mut copied, mut i) = (0usize, 0usize);
+    let mut copied = 0usize;
 
-    while let Some((open_idx, q)) = match (
-        next_cached(input, '\'', i, &mut next_sq),
-        next_cached(input, '"', i, &mut next_dq),
-    ) {
-        (Some(a), Some(b)) => Some(if a < b { (a, '\'') } else { (b, '"') }),
-        (Some(a), None) => Some((a, '\'')),
-        (None, Some(b)) => Some((b, '"')),
-        (None, None) => None,
-    } {
+    while let Some(&q) = bytes.get(open_idx) {
         let inner_start = open_idx.saturating_add(1);
-        let close = if q == '\'' {
-            next_cached(input, '\'', inner_start, &mut next_sq)
+        let tail = bytes.get(inner_start..).unwrap_or(&[]);
+        let next_scan = if let Some(close_rel) = find_byte(tail, q) {
+            let close_idx = inner_start.saturating_add(close_rel);
+            let inner_bytes = bytes.get(inner_start..close_idx).unwrap_or(&[]);
+            if inner_bytes.iter().any(|&b| is_cmd_sep(b)) {
+                inner_start
+            } else {
+                let other_q = if q == b'\'' { b'"' } else { b'\'' };
+                if !saw_inner_quote && find_byte(inner_bytes, other_q).is_some() {
+                    saw_inner_quote = true;
+                }
+                if !changed {
+                    if out.capacity() < input.len() {
+                        out.reserve(input.len().saturating_sub(out.capacity()));
+                    }
+                    changed = true;
+                }
+                if let Some(span) = input.get(copied..open_idx) {
+                    out.push_str(span);
+                }
+                if let Some(inner) = input.get(inner_start..close_idx) {
+                    out.push_str(inner);
+                }
+                copied = close_idx.saturating_add(1);
+                copied
+            }
         } else {
-            next_cached(input, '"', inner_start, &mut next_dq)
+            inner_start
         };
-        let Some(close_idx) = close else {
-            i = inner_start;
-            continue;
+        let Some(rel) = find_any_quote(bytes.get(next_scan..).unwrap_or(&[])) else {
+            break;
         };
-        let inner_bytes = bytes.get(inner_start..close_idx).unwrap_or(&[]);
-        if inner_bytes.iter().any(|&b| is_cmd_sep(b)) {
-            i = inner_start;
-            continue;
-        }
-        // The opposite quote slot was just refreshed to `>= i <= open_idx`, and since
-        // `bytes[open_idx] == q`, it is strictly `> open_idx`, making this O(1) exact.
-        let other_next = if q == '\'' { next_dq } else { next_sq };
-        saw_inner_quote |= other_next.is_some_and(|p| p < close_idx);
-
-        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
-        if let Some(span) = input.get(copied..open_idx) {
-            buf.push_str(span);
-        }
-        if let Some(inner) = input.get(inner_start..close_idx) {
-            buf.push_str(inner);
-        }
-        i = close_idx.saturating_add(1);
-        copied = i;
+        open_idx = next_scan.saturating_add(rel);
     }
 
-    let mut buf = out?;
+    if !changed {
+        return (false, false);
+    }
     if let Some(tail) = input.get(copied..) {
-        buf.push_str(tail);
+        out.push_str(tail);
     }
-    Some((buf, saw_inner_quote))
+    (true, saw_inner_quote)
 }
 
 /// Strips up to two layers of balanced `'`/`"` quote pairs within each command segment
 /// (`b''ash` -> `bash`, `'import s'ocket` -> `import socket`, `"b''ash"` -> `bash`) while leaving
-/// unpaired apostrophes (`it's`, `don't`) untouched. Returns `None` when nothing changes.
-pub(super) fn strip_token_quote_pairs(input: &str) -> Option<String> {
-    let (first, saw_inner_quote) = strip_token_quote_pairs_once(input)?;
-    if !saw_inner_quote {
-        return Some(first);
+/// unpaired apostrophes (`it's`, `don't`) untouched. Reuses caller scratch buffers.
+pub(super) fn strip_token_quote_pairs_into<'a>(
+    input: &str,
+    buf1: &'a mut String,
+    buf2: &'a mut String,
+) -> Option<&'a str> {
+    let (changed1, saw_inner) = strip_token_quote_pairs_once_into(input, buf1);
+    if !changed1 {
+        return None;
     }
-    Some(strip_token_quote_pairs_once(&first).map_or(first, |(second, _)| second))
+    if !saw_inner {
+        return Some(buf1.as_str());
+    }
+    let (changed2, _) = strip_token_quote_pairs_once_into(buf1.as_str(), buf2);
+    Some(if changed2 { buf2.as_str() } else { buf1.as_str() })
+}
+
+#[cfg(test)]
+pub(super) fn strip_token_quote_pairs(input: &str) -> Option<String> {
+    let (mut b1, mut b2) = (String::new(), String::new());
+    strip_token_quote_pairs_into(input, &mut b1, &mut b2).map(str::to_owned)
 }
 
 #[cfg(test)]
