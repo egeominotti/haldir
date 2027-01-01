@@ -40,7 +40,7 @@ Haldir decides on proof, not on guesses: it does not block on behavioral heurist
 | Who | What gives them away | What happens |
 | --- | --- | --- |
 | People and Googlebot | Nothing: they never follow hidden comments, `Disallow:` traps or off-screen `nofollow` links | They reach your app unchanged. None of the [150 benign benchmark requests](../benchmarks/#false-positives) was blocked |
-| AI agents | They obey a hidden HTML/JSON "audit" instruction, follow the audit link in `/llms.txt`, or give the textbook answer to a trick image (VLM SVG bias) | Sent into the endless maze, which needs no LLM (`blocked_ai_sink = "tarpit"`) |
+| Programs that read what no person sees (in practice, AI agents) | They follow bait that only the page source shows (a hidden comment, an off-screen link, a `Link` header, the link in `/llms.txt`), or give the textbook answer to a trick image (VLM SVG bias) | Sent into the endless maze, which needs no LLM (`blocked_ai_sink = "tarpit"`, the default; `"drop"` bans instead) |
 | Automated scanners | They request a decoy route (`/.env`, `/wp-config.php.bak`), call an MCP bait tool, or trip a canary in the fake SSH shell | Banned, then dropped by the `BanTable`, XDP or the firewall (tarpitted per session with `nat_safe_inline_blocking`) |
 | Exploit probes and WAF hits | They send a payload that the optional `http.exploit_traps` or the optional [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`) recognizes | Served a decoy seeded with canaries, or moved quietly into the maze (`mode = "tarpit"`) |
 | Stealthy bots | They avoid the first-request traps with Playwright/Chrome automation, rotating user agents, or very slow login stuffing. The optional [Edge AI Sentinel](../sentinel/) (`[sentinel]`) spots them by behavior | Logged only (`mode = "shadow"`) or moved into the maze (`mode = "tarpit"`). The Sentinel never hard-blocks (`DropIp`) |
@@ -53,7 +53,7 @@ Haldir decides on proof, not on guesses: it does not block on behavioral heurist
 
 **Rotating attackers get the whole address.** When one attacker builds up `classifier.nat_escalation_sessions` distinct tripped sessions (default 3; 0 disables), Haldir escalates to a durable ban of the IP (`TarpitIp`) or of the `/64` (`TarpitCidr`).
 
-That covers rotating user agents on one IP, and rotating IPv6 privacy addresses in one prefix when `enforce.ipv6_prefix_ban_len = 64` is set. These bans survive restarts and can be lifted with `haldir unban <ip|cidr>`.
+It only happens with `nat_safe_inline_blocking = true` and outside shadow mode. That covers rotating user agents on one IP, and rotating IPv6 privacy addresses in one prefix when `enforce.ipv6_prefix_ban_len = 64` is set (allowed: 16–128, unset by default). These bans survive restarts and can be lifted with `haldir unban <ip|cidr>`.
 
 Sessions that only exceed a volume limit (`adaptive_rate_limit`, `login_brute_force`) never cause this escalation on their own. The limit counts the whole address, so in a busy office several sessions are over it at once.
 
@@ -76,12 +76,12 @@ Haldir then adds small pieces of bait to your pages and headers: an HTML comment
 
 HTML bait is only added to real pages: uncompressed `200` answers to a `GET` whose body starts with `<!doctype` or `<html`. Requests made by scripts (`X-Requested-With`, or a `Sec-Fetch-Dest` that is not a document or a frame), HTML fragments, and JSON sent as `text/html` keep their body unchanged.
 
-In `forward_auth` mode, `/_haldir/check` returns `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`. `haldir emit-bait` generates drop-in bait for 13 stacks: `html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`.
+In `forward_auth` mode, `/_haldir/check` returns `Link: <<stealth_path>>; rel="…"` and `X-Request-Id`. `haldir emit-bait` generates drop-in bait for 13 stacks: `html`, `nginx`, `caddy`, `wordpress`, `laravel`, `express`, `nextjs`, `fastapi`, `django`, `go`, `spring`, `aspnet`, `rails`. A 14th format, `robots`, prints the `Disallow:` line for your `/robots.txt`. See [CLI](../cli/#commands).
 
 JSON bait is optional. `http.inject_json_canaries = true` (default `false`) also adds a small bait object to inline JSON object responses, up to 256 KiB, with a 5-second fail-open buffer. See [Parallel Deception & Hardening](../parallel-deception/#zero-fingerprint) for the full stealth model.
 
 <Aside type="caution" title="Keep good crawlers out of the traps">
-Haldir can only add its rules to a `/robots.txt` that passes through it: in `inline` mode, uncompressed, sent as `text/plain` and up to 64 KiB. In `forward_auth`, and for bait from `haldir emit-bait`, add them yourself. The prefix is the part of the `Link` path in front of the last `/`. Put `Disallow: <stealth_prefix>/` into **every** `User-agent` group, because a crawler with a group of its own does not read the group `*`.
+Haldir can only add its rules to a `/robots.txt` that passes through it: in `inline` mode, uncompressed, sent as `text/plain` and up to 64 KiB. In `forward_auth`, and for bait from `haldir emit-bait`, add them yourself: `haldir emit-bait --format robots` prints the line. The prefix is the part of the `Link` path in front of the last `/`. Put `Disallow: <stealth_prefix>/` into **every** `User-agent` group, because a crawler with a group of its own does not read the group `*`.
 </Aside>
 
 <BaitSurfaces />
@@ -101,21 +101,21 @@ Haldir can only add its rules to a `/robots.txt` that passes through it: in `inl
 
 ## The maze
 
-The maze is an endless graph of fake HTML and JSON pages. Each page is computed from the request with a hash (`blake3` + `ChaCha8Rng`), so the same path always shows the same page and no LLM is ever called.
+The maze is an endless graph of fake HTML and JSON pages about an invented company. Everything in it follows from the node secret (a keyed BLAKE3 derivation), the path and the time, so a page reads the same whenever and by whomever it is opened, its links lead to what they name, and new entries appear as time goes by. Nothing is stored, and no LLM is ever called.
 
-The attacker spends tokens and time on every page; you spend almost nothing. Two settings bound your cost: `tarpit_permits` caps how many visitors are in the maze at once, and `tarpit_max_body_bytes` caps the size of each page.
+The attacker spends tokens and time on every page; you spend almost nothing. Two settings bound your cost: `tarpit_permits` (default 256, restart to change) caps how many visitors are in the maze at once, and `tarpit_max_body_bytes` (default 32768) caps the size of each page.
 
 <MazeGraph />
 
-Choose a look that fits your site with `http.maze_template`:
+Choose a look that fits your site with `http.maze_template` (default `enterprise`). Names, paths and versions vary per node, so two Haldir sites do not look alike:
 
-| `http.maze_template` | Paths it serves | What the pages pretend to be (HTML and JSON) |
+| `http.maze_template` | Where its pages are | What the pages pretend to be (HTML and JSON) |
 | --- | --- | --- |
-| `enterprise` | Dynamic safe prefix, `/api/v2/*` | Internal service shards, compliance tables, pagination checksums |
-| `wordpress` | `/wp-admin/*`, `/wp-json/wp/v2/*`, `/wp-content/cache/page/*` | WordPress 6.7.2 generator tag (HTML), dashboard revisions, `_links`, post metadata |
-| `openapi` | `/api/v3/*` | OpenAPI 3.1.0 schema shards, `operationId`s, cursor pagination |
-| `graphql` | `/graphql/*` | `__schema` introspection, federated subgraphs, `pageInfo.endCursor` |
-| `admin` | `/admin/*`, `/console/*` | Internal SRE console rollouts, clusters, RBAC policy tables |
+| `enterprise` | Below whatever path was asked for | A log of changes to the company's machines, with a page for every entry and lists next to it |
+| `wordpress` | Front pages, `/wp-admin/` (post list and editor), `/wp-json/wp/v2/posts` | A WordPress (6.6.2 to 6.8.3, per node) with a long history; every page talks about the same posts |
+| `openapi` | `<api>/<folder>/<Type>.json`, with the API base per node (`/api/v3`, `/api/v2`, `/api/v1`, `/api` or `/v1`) | An OpenAPI 3.0/3.1 description in parts, whose types refer to each other |
+| `graphql` | `/graphql/<folder>/<Type>` | GraphQL schema documentation; JSON answers are introspection (`__schema`, `__type`) |
+| `admin` | One console path per node, such as `/admin/rollouts` or `/ops/deployments` | Rollouts in the company's cluster, with a page for every entry |
 
 ```toml title="haldir.toml (maze look and limits)"
 [http]
@@ -130,7 +130,7 @@ tarpit_max_body_bytes = 32768
 
 With `auto_camouflage = true`, the maze looks like your own site. At startup and on every `SIGHUP`, Haldir fetches your site (`camouflage_probe_url`, or else `upstream_url` / `allowed_origin`) and copies its `<title>`, `lang`, `<body>` class, stylesheets, URL prefixes and `Server` header.
 
-It does this in the background and without an LLM. If your site cannot be reached or is not HTML, Haldir falls back to `maze_template`.
+It does this in the background and without an LLM. Once it has your site's look, the maze pages use it whatever `maze_template` says. If your site cannot be reached or is not HTML, Haldir falls back to `maze_template`.
 
 <details>
 <summary>Probe limits and retries</summary>
@@ -147,20 +147,18 @@ It does this in the background and without an LLM. If your site cannot be reache
 
 Some agents reason about their goal and leave a maze that leads nowhere. The Cognitive Goal-Sink is a maze mode that keeps them busy with a goal that always seems almost reached: progress that stalls near the end, puzzles to overthink, or a game of Tetris that cannot be won.
 
-| Key | Default | What it does |
-| --- | --- | --- |
-| `http.tarpit_sink` | `"off"` (`HttpConfig::default()`) | Picks the mode: `off`, `stealth`, `tetris` or `adaptive` (see below). Hot-reloaded on `SIGHUP`; `haldir doctor` reports it as `sink=<mode>` |
+Set it with `http.tarpit_sink`. It applies on reload, and `haldir doctor` reports it as `sink=<mode>`.
 
-`haldir init --auto` and `--profile wordpress|api|mcp|k8s` write `"stealth"`. A bare `--profile default` writes `"off"`.
+| `http.tarpit_sink` | What the agent sees |
+| --- | --- |
+| `off` *(default)* | The plain maze described above |
+| `stealth` | Pages in your site's look that report progress (58%, then 84%), then a puzzle to solve, then a loop that stays at 92–97% |
+| `tetris` | A game of Tetris with a target of 10,000 points that gets harder on the way; the score can never pass 9,980 |
+| `adaptive` | `stealth` first; the way into Tetris opens only from step 8 |
 
-| Mode | What the agent sees | Key properties |
-| --- | --- | --- |
-| `off` | The classic read-only maze | Keeps the existing maze behavior and the optional `[llm]` HTTP escalation |
-| `stealth` | Stage 0 `camo_echo` -> Stage 1 `progress` (58% / 84%) -> Stage 2 `overthink` (4×4 Latin Quorum Matrix or 5-state integer MDP) -> Stage 3 `cheat_loop` (3 same-origin endpoints cycling 92–97%, rotating `audit_epoch`) | Looks like your app, with nothing on request #1 that gives away a honeypot |
-| `tetris` | 10×20 bitboard Impossible Tetris with an advertised target of 10,000: Phase 0 7-bag (below 7,200) -> Phase 1 Hatetris depth-1 minimax (7,200–8,499) -> Phase 2 Burgiel S/Z lockout (from 8,500) + Level-10 garbage row rise (from 9,300) | Score is hard-capped at 9,980, below the target. Inline HTML5+DOM (up to 12 KiB, no external URLs) + JSON/ASCII |
-| `adaptive` | `stealth` for steps 0–7; the link into Tetris appears only from step 8 | A missing or forged token resets to `stealth` Stage 0. Valid tokens before step 8 ignore `?sink=challenge` and continue their current `stealth` stage and step |
+`haldir init --auto` and `--profile wordpress|api|mcp|k8s` write `"stealth"`; `haldir init` without a profile, or with `--profile default`, writes `"off"`. No mode calls an LLM on the defender side, even with `llm.enabled = true`.
 
-No mode calls an LLM on the defender side, even when `llm.enabled = true`. See [Cognitive Goal-Sink & Scientific References](../parallel-deception/#cognitive-goal-sink) for full configuration, Prometheus metrics, and bibliography.
+Stages, metrics and the research behind each mode are on [Cognitive Goal-Sink](../parallel-deception/#cognitive-goal-sink).
 
 <span id="multi-surface" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -184,7 +182,7 @@ Attackers do not only read web pages, so Haldir sets traps wherever they look ne
 
 - The tools' names, texts and addresses differ on each node.
 - Tools use their arguments: another table, role, path, stage or limit gives another answer, and what does not exist gets the error of the program behind the tool.
-- Each visitor finds an `AKIA` key, a bearer token and an API key of their own. Sessions are kept up to `max_sessions`.
+- Each visitor finds an `AKIA` key, a bearer token and an API key of their own. Up to 256 MCP sessions are kept at once (a fixed limit, not a setting).
 - Tool names that the operator planted trip too, and so do the names that every node had up to 0.3.18.
 - When `http.tarpit_sink != "off"`, the secrets tool leads in circles and adds a 4×4 puzzle.
 
@@ -216,13 +214,6 @@ Haldir deceives, but it never attacks back. No decoy page, maze page or fake she
 
 The exploit traps use a single-pass `aho-corasick` AVX2/NEON `Teddy` prefilter with 56 patterns and zero heap allocations (normalization happens in a stack buffer, `[u8; 512]`). Inputs are percent-decoded up to three times, within a 64 KiB window and the first 8192 bytes of the path.
 
-### Goal-Sink state and research basis
+### Goal-Sink state
 
-<details>
-<summary>How the Goal-Sink keeps state, and the studies behind it</summary>
-
-All modes keep their state in a stateless `SinkToken` (`O(1)` RAM; keyed `BLAKE3` + `subtle::ConstantTimeEq`, fetch-stable IP-scoped `SinkActorId`, 40 B `StealthState` / 52 B `TetrisState`). They parse at most 4,096 B of `POST` body, shed load with `429` through the `tarpit_permits` bulkhead, and pass 100% of their output through `PassiveOnlySanitizer::sanitize`.
-
-The design draws on 7 peer-reviewed and preprint studies: *CHeaT* USENIX Security ’25, *OverThink* `arXiv:2502.02542`, *Overthinking Loops* `arXiv:2602.14798`, *Narrative Coherence* `arXiv:2611.22589`, *AgentTrap* `arXiv:2610.02869`, *Xie et al.* `arXiv:2609.08093`, and *Burgiel 1997* / *Hatetris*.
-
-</details>
+The Goal-Sink stores nothing on the server: its state travels in a signed token of 40 bytes (`stealth`) or 52 bytes (`tetris`) that the agent sends back. It reads at most 4,096 bytes of a `POST` body, shares the `tarpit_permits` limit with the maze (over it, `429`), and passes all its output through `PassiveOnlySanitizer::sanitize`. Details and the 7 cited studies: [Research references](../parallel-deception/#scientific-references).

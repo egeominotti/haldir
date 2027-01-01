@@ -1,0 +1,294 @@
+---
+title: From shadow mode to blocking
+description: 'A safe path from install to enforcement: run Haldir in shadow mode, review who would have been banned, allowlist what must never be stopped, turn on blocking, add optional layers one at a time, and know how to roll back.'
+head:
+  - tag: title
+    content: 'Haldir rollout: from shadow mode to blocking without hurting real users'
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+This page is for the operator, or the buyer, who has one question before turning Haldir on: will it block my real users? It takes you from install to enforcement in steps that you can undo at any time.
+
+The short version: install, switch to shadow mode, watch for at least a day, allowlist what must never be stopped, then set `shadow_mode = false`. Every step below says how to check it and how to go back.
+
+## What shadow mode does
+
+In **shadow mode** (`shadow_mode = true`), Haldir runs every check as usual but stops nobody new. It records what it would have done as `audit_only` events, and the request goes on to your app. You see the result in `haldir top`, `haldir report` and the audit log.
+
+While shadow mode is on:
+
+- **Trap hits are recorded, not acted on.** A visitor who touches a canary (a fake secret, route or key that only an attacker would use) gets your real app, not the maze or a ban. In `haldir top` the row says `only watched`.
+- **The Zero-Rule WAF only reports.** `[waf]` drops to `mode = "detect"` whatever its own `mode` says, and so does Response DLP.
+- **Sentinel cannot tarpit.** Its verdicts are logged, also with `sentinel.mode = "tarpit"`.
+- **Bans from other nodes are not applied.** A node in shadow mode counts them as `haldir_peer_sync_received_total{status="shadow"}` and does nothing else.
+- **The kernel is left alone.** Bans are not put back into `nftables`, `pf` or XDP.
+- **Bans that are already in force go on** until they end. Shadow mode stops new bans only. The log and `haldir doctor` say how many there are.
+
+### The default, and why you set it yourself
+
+The built-in default depends on the mode: when `shadow_mode` is missing from `haldir.toml`, it is `true` for `inline` and `forward_auth`, and `false` for `standalone`.
+
+That default rarely applies, because `haldir init` writes the key itself, as `shadow_mode = false`. `install.sh --systemd` runs `haldir init`, so **a fresh install blocks from the first request your proxy sends it**.
+
+| What `haldir.toml` says | `mode` | What Haldir does |
+| --- | --- | --- |
+| No `shadow_mode` line | `inline` or `forward_auth` | Shadow mode: records, bans nobody new |
+| No `shadow_mode` line | `standalone` | Blocks |
+| `shadow_mode = false` (what `haldir init` writes) | any | Blocks |
+| `shadow_mode = true` | any | Shadow mode |
+
+<Aside type="caution" title="Switch to shadow mode before you connect the proxy">
+The installer starts `haldir.service` but does not change your proxy's configuration, so no visitor reaches Haldir until you connect it. Set `shadow_mode = true` in that gap, as in the steps below.
+</Aside>
+
+## Day 0: install and connect
+
+<Steps>
+
+1. **Install Haldir as a service.** On the server that runs your reverse proxy:
+
+   ```bash title="Install as a systemd service"
+   curl -fsSLO https://github.com/egeominotti/haldir/releases/latest/download/install.sh
+   sudo sh install.sh --systemd --auto
+   ```
+
+   With `--auto` the installer detects your proxy and writes `/etc/haldir/haldir.toml` with `mode = "forward_auth"` (`inline` for Apache, `standalone` when there is no proxy). It writes the matching proxy config to `/etc/haldir/proxies/<proxy>.conf` and starts the service. See [Quickstart & Install](../) for every file it creates.
+
+2. **Switch to shadow mode.** Open `/etc/haldir/haldir.toml`, change the `shadow_mode` line near the top, and reload:
+
+   ```toml title="/etc/haldir/haldir.toml"
+   shadow_mode = true   # record only; nobody new is banned
+   ```
+
+   ```bash title="Apply the change and check it"
+   sudo haldir reload --config /etc/haldir/haldir.toml
+   sudo haldir status --config /etc/haldir/haldir.toml   # mode: forward_auth (shadow=true)
+   ```
+
+3. **Connect your proxy.** Copy the Haldir parts of `/etc/haldir/proxies/<proxy>.conf` into your proxy's configuration, adjust the addresses and reload the proxy. If the proxy runs on another machine or in a container, add its address to `trusted_proxies`. [Reverse Proxies](../proxies/) has the config for each proxy and explains what to trust.
+
+4. **Confirm that Haldir sees traffic.** Browse a few pages of your site, then run:
+
+   ```bash title="Is the proxy asking Haldir?"
+   sudo haldir doctor --config /etc/haldir/haldir.toml
+   curl -s http://127.0.0.1:9090/metrics | grep haldir_check_decisions_total
+   sudo haldir top --config /etc/haldir/haldir.toml
+   ```
+
+   - `haldir doctor` says `HEALTHY` on its first line, its `config` line shows `shadow=true`, and its `daemon` line says `reachable`.
+   - `haldir_check_decisions_total{decision="allow"}` grows with every page you load. It counts one decision per request in `forward_auth` and `inline` mode. If it stays flat, the proxy is not asking Haldir.
+   - `haldir top` says `WATCHING ONLY` on its first line. Press `t` for the totals since the start, requests included.
+   - `sudo journalctl -u haldir` shows no `a check came from a proxy that is not in trusted_proxies`. If it does, fix `trusted_proxies` first: until then Haldir sees all your visitors as one address.
+
+</Steps>
+
+## The soak: watch before you block
+
+Leave Haldir in shadow mode for **at least 24 hours**, and long enough to cover your busiest hours and your scheduled jobs (backups, crawlers you run, partner imports). The goal is a list of every visitor Haldir would have stopped, so that none of them surprises you later.
+
+### Turn on the bait
+
+`haldir init` writes `http.inject_web_canaries = false`. Turn the hidden bait on now, so the soak shows the AI agents that take it. It is hot-reloaded.
+
+```toml title="/etc/haldir/haldir.toml ([http] section)"
+[http]
+inject_web_canaries = true   # hidden bait in pages and headers; people never see it
+```
+
+In `inline` mode Haldir adds the bait to your pages and `/robots.txt` itself. In `forward_auth` mode it adds the headers, and you add page bait and the `robots.txt` lines with `haldir emit-bait`. See [Detection & Mazes](../detection/#discovery-bait).
+
+### Who would have been banned
+
+Check these once or twice a day during the soak.
+
+- **`haldir top`:** one row for each visitor who touched a trap in the last 24 hours. In shadow mode they are marked `only watched`. `Enter` opens the story: what they touched, how strong the evidence is, the request that led to it, and `Not blocked: Haldir only watches (shadow_mode).`
+- **`haldir report`:** one timeline per visitor. The summary shows how many events were in shadow mode (`Audit Events Analyzed | N (M shadow)`), and each such step is tagged `(shadow)`.
+
+  ```bash title="Reports for the soak"
+  sudo haldir report --since-hours 24
+  sudo haldir report --actor 203.0.113.42 --format json --output ./one-visitor.json
+  ```
+
+- **The audit log:** every decision is one flat JSON line in `/var/lib/haldir/audit.jsonl`. Decisions that shadow mode held back carry `"shadow_mode": true`, with reasons such as `shadow_hard_canary`, `shadow_semantic_canary` or `shadow_exploit_trap:<kind>`.
+
+  ```bash title="List the visitors that shadow mode let through"
+  sudo jq -c 'select(.event_kind == "security_audit" and .shadow_mode == true)
+              | {client_ip, path, reason}' /var/lib/haldir/audit.jsonl
+  ```
+
+- **The soak report:** `scripts/shadow-soak-report.sh` in a checkout of the Haldir repository (it needs `python3`) reads the audit log and ends with `GO` or `REVIEW`. Its `Decisions Held Back` table lists every visitor who would have been banned; it also suggests `exclude_paths` for WAF findings on your own routes. See [the Zero-Rule WAF soak](../zero-rule-waf/#shadow-soak-promotion).
+
+  ```bash title="GO / REVIEW report"
+  sudo ./scripts/shadow-soak-report.sh --log /var/lib/haldir/audit.jsonl
+  ```
+
+For each visitor on the list, ask: is this someone I know? Your office, an uptime monitor, a partner, your own security scanner? If so, allowlist it (below). If it is a stranger that asked for `/.env` or used a planted key, Haldir is doing its job.
+
+### Metrics to watch
+
+All of these are on `http://127.0.0.1:9090/metrics`. The [Prometheus alerts](../cli/#prometheus-alerts) cover most of them.
+
+| Metric | What it tells you during the soak |
+| --- | --- |
+| `haldir_shadow_mode` | `1` while Haldir only watches. This is what the running daemon does, whatever the file says now |
+| `haldir_check_decisions_total{decision}` | One per request: proof that the proxy asks Haldir |
+| `haldir_exploit_traps_total{kind}` | Exploit probes that hit a trap |
+| `haldir_waf_detections_total{kind,mode}` | Zero-Rule WAF findings; `mode="detect"` during shadow mode |
+| `haldir_inline_fail_open_total` | Checks that Haldir could not decide and let through. It should stay at 0 |
+| `haldir_client_ip_headers_differ_total` | A trusted proxy named different visitors in its headers. Fix it before you block ([why](../proxies/#nat-proxy-v2)) |
+| `haldir_sentinel_verdicts_total{class,mode}` | Sentinel verdicts, if you run it |
+
+### Allowlist what must never be stopped
+
+`allowlist_cidrs` lists the networks that Haldir never tarpits, drops or bans, not even in XDP. Allowlisted visitors get no bait, the Zero-Rule WAF does not inspect them, and the inline per-client limits do not apply to them. The allowlist is hot-reloaded.
+
+```toml title="/etc/haldir/haldir.toml (above the first [section])"
+allowlist_cidrs = [
+  "198.51.100.7/32",    # our uptime monitor
+  "203.0.113.0/28",     # our vulnerability scanner and pentest vendor
+  "192.0.2.50/32",      # partner that posts orders to our API
+]
+```
+
+Check an address offline, without sending anything to the daemon:
+
+```bash title="Is this address allowlisted?"
+sudo haldir check --config /etc/haldir/haldir.toml --ip 198.51.100.7 --uri /
+# decision: allowlisted
+```
+
+What to put on it, and what not:
+
+- **Your own scanners and pentest vendors.** They ask for `/.env` and send exploit payloads on purpose, so they trip traps by design.
+- **Uptime monitors and health checks from outside.** They do not touch traps, but a monitor that polls often can go over the WAF's per-client rate limit (`[waf] rate_limit_rpm`, 120 a minute by default).
+- **Partners and webhooks.** Allowlist a partner's fixed addresses. For a webhook route that carries code-like bodies, prefer `waf.exclude_paths` for that route over allowlisting the sender ([how](../zero-rule-waf/#exclude-paths)).
+- **Offices and corporate NAT:** do not allowlist a whole shared network just because many people use it. With `nat_safe_inline_blocking = true`, which `--auto` sets, a ban in `inline` and `forward_auth` mode hits one session (the address plus a fingerprint of the client), not everybody behind the address. Only when `classifier.nat_escalation_sessions` distinct sessions (default 3) trip from one address does Haldir ban the address itself. For an office that signs in a lot, raise `[waf] login_attempt_limit` or allowlist its network ([details](../zero-rule-waf/#login-brute-force)).
+
+<Aside type="caution" title="Keep the allowlist narrow">
+An allowlisted address is not inspected at all. An attacker who comes from it, or who can make Haldir believe they do, is never stopped. That is also why `trusted_proxies` must be right before you rely on the allowlist.
+</Aside>
+
+## Turn on blocking
+
+When the soak list holds only strangers, and everyone you know is allowlisted, turn blocking on.
+
+<Steps>
+
+1. **Keep the WAF reporting for now.** `--auto` writes `[waf] enabled = true` with `mode = "tarpit"`. Shadow mode held it at `detect`, so ending shadow mode would turn the WAF on at the same moment. To change one thing at a time, set its mode to `detect` first and promote it later ([below](#add-optional-layers-one-at-a-time)):
+
+   ```toml title="/etc/haldir/haldir.toml ([waf] section)"
+   [waf]
+   mode = "detect"   # promote to "tarpit" after its own soak
+   ```
+
+2. **In `forward_auth` mode, keep good crawlers out.** If you turned on the bait, make sure your `/robots.txt` has the `Disallow:` line from `haldir emit-bait --format robots` in **every** `User-agent` group. In `inline` mode Haldir adds it.
+
+3. **End shadow mode and reload.**
+
+   ```toml title="/etc/haldir/haldir.toml"
+   shadow_mode = false
+   ```
+
+   ```bash title="Apply"
+   sudo haldir reload --config /etc/haldir/haldir.toml
+   # reloaded /etc/haldir/haldir.toml via ... (daemon_healthy=true)
+   ```
+
+   `haldir reload` waits for the daemon's answer. If the daemon refuses the file, nothing changes and the command says so ([see Troubleshooting](../troubleshooting/#a-reload-did-not-apply)).
+
+4. **Check that blocking is on.** `sudo haldir status` shows `shadow=false`, `haldir_shadow_mode` is `0`, and `haldir top` no longer says `WATCHING ONLY`. When nothing needs you, its first line says `blocking is on · nothing needs you`.
+
+5. **Watch the first day closely.** Look at `haldir top` and `sudo haldir bans list` a few times. Lift any wrong ban at once with `sudo haldir unban <address>`.
+
+</Steps>
+
+### What changes on the wire
+
+Nothing changes for visitors who touch no trap. For those who do:
+
+| | In shadow mode | With blocking on |
+| --- | --- | --- |
+| `forward_auth` check (`/_haldir/check`) | A trap hit is answered with `x-haldir-decision: allow`, and the request goes to your app | `403` with `x-haldir-decision: block`, or a tarpit answer (`x-haldir-decision: tarpit`, `x-haldir-action: tarpit`) that the shipped proxy configs send to the maze listener (`127.0.0.1:8080`). Envoy shows a plain `403` |
+| `inline` mode | A trap hit is forwarded to your app | The visitor gets the maze, or the connection is closed |
+| Bans | Recorded as `audit_only` events | Saved in SQLite and sent to every configured sink: the OS firewall, XDP, Cloudflare, CrowdSec, peers, webhooks |
+| Kernel drivers | Left alone | The reload that ends shadow mode puts the bans in force back into `nftables`, `pf` and XDP |
+| Zero-Rule WAF | Always `detect` | Its own `[waf] mode` |
+| Sentinel | Logs only | Can tarpit if `sentinel.mode = "tarpit"` |
+| Bans from peers | Counted, not applied | Applied |
+
+The **maze** is the endless graph of fake pages that a trapped visitor gets instead of your site (`http.maze_template`). With `--auto` it also runs the Cognitive Goal-Sink (`http.tarpit_sink = "stealth"`), a maze mode with a goal that is never reached. See [Detection & Mazes](../detection/).
+
+## Add optional layers, one at a time
+
+Each layer below is optional. Add one, watch it, then add the next. The order goes from least to most reach: the WAF acts on single requests, the kernel drops whole addresses, and the mesh shares bans with every other node.
+
+| Order | Layer | Start with | Promote to | Applies with | Details |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Zero-Rule WAF | `[waf] enabled = true`, `mode = "detect"` | `mode = "tarpit"` after a clean 24-hour soak report. `"block"` only if you want hard drops | `haldir reload` | [Zero-Rule WAF](../zero-rule-waf/) |
+| 2 | Edge AI Sentinel | `[sentinel] enabled = true`, `mode = "shadow"` | Keep `"shadow"` for now: the shipped models are not yet accurate enough to tarpit | Restart to turn it on; `mode` reloads | [Sentinel](../sentinel/) |
+| 3 | OS firewall | `enforce.firewall_backend = "nftables"` with `firewall_dry_run = true` | `firewall_dry_run = false` | Restart (`[enforce]`) | [Kernel and firewall bans](../waf-sinks/#xdp-tetragon) |
+| 4 | Linux XDP | `enforce.ebpf_enabled = true`, `ebpf_program_path`, `ebpf_interfaces` | — | Restart (`[enforce]`) | [Linux XDP](../waf-sinks/#xdp-tetragon) |
+| 5 | Peer mesh | Enroll the new node with `shadow_mode = true` | `shadow_mode = false` on that node | Restart to join | [Ban sinks](../waf-sinks/#outbox-sinks) |
+
+Notes on each step:
+
+- **WAF.** Run `scripts/shadow-soak-report.sh` after the WAF soak, and put your own routes that it flags into `exclude_paths`. With Apache, `--auto` turns off request-body inspection (`inspect_post_body_bytes = 0`); soak again before you turn it on.
+- **Sentinel.** It can never ban anyone outright, only send a session into the maze, and Haldir carries on without it if it stops. Turning it on (`enabled`) takes a restart; switching `mode` takes a reload.
+- **Firewall and XDP.** Allowlist your own address and your load balancers first: a kernel drop stops everything a banned address sends, not only its web requests. In dry-run mode, `haldir doctor` says `dry run: commands are logged and nothing is blocked by the OS firewall`. XDP needs Linux 5.10 or later.
+- **Mesh.** A node in shadow mode does not apply bans from its peers, so a new node can join and show what it would have done before it acts. `haldir peer status` shows every peer, its version and its certificate expiry.
+
+## Roll back
+
+Pick the smallest step that solves the problem.
+
+| Situation | Do this | What happens |
+| --- | --- | --- |
+| One visitor was banned by mistake | `sudo haldir unban <address or network>` (add `--cluster` for every node) | The ban is lifted in the daemon, the database and every driver: `nftables`, `pf`, XDP, Cloudflare, CrowdSec |
+| Stop new bans | `shadow_mode = true`, then `haldir reload` | Nobody new is banned. Bans in force go on until they end |
+| Let everybody in, now | `allowlist_cidrs = ["0.0.0.0/0", "::/0"]`, then `haldir reload` | The ban table, `nftables` and XDP let every address through. `pf`, Cloudflare and CrowdSec keep their entries until you `haldir unban` them. Nothing is deleted. See the [FAQ](../faq/#let-everybody-in) |
+| A new version misbehaves | `sudo sh install.sh --rollback --systemd`, or `sudo haldir update --rollback --restart-systemd` | The previous binary (`haldir.prev`) is restored, the service is restarted and checked |
+| Take Haldir out of the path | Remove the Haldir lines from your proxy config and reload the proxy | Your proxy serves your app as before Haldir |
+| Remove Haldir | `sudo sh install.sh --uninstall --systemd` | Binary and unit are removed, and so is the `nftables` table `inet haldir` with its bans. `/etc/haldir` and `/var/lib/haldir` stay |
+
+```bash title="Rollback commands"
+sudo haldir unban 203.0.113.42 --config /etc/haldir/haldir.toml
+sudo haldir bans list --config /etc/haldir/haldir.toml
+sudo sh install.sh --rollback --systemd
+sudo sh install.sh --uninstall --systemd
+```
+
+### When Haldir is down
+
+With most proxies your site stays up when Haldir stops or hangs: the shipped configs send the request to your app without a verdict (fail open). A check that fails inside Haldir answers `allow` and is counted in `haldir_inline_fail_open_total`.
+
+| Proxy | Haldir stopped | Haldir hangs |
+| --- | --- | --- |
+| Caddy, Nginx, HAProxy, Envoy | Request goes to the app | Request goes to the app after `250ms` |
+| Kubernetes NGINX Ingress | Request goes to the app after `50ms` | Request goes to the app after `250ms` |
+| Apache2 (`inline`) | Request goes to the app; requests in flight can get a `502` | Error after `ProxyTimeout` (`30s`) |
+| Traefik (`forwardAuth`) | **`500` for every visitor** | **`500` after `30s`** |
+
+While Haldir gives no answer, nobody is checked, banned visitors included. Bans in the OS firewall and in XDP stay active. Haldir removes an address from the firewall when its ban ends or is lifted, so it has to be running then. A daemon that hangs for a minute ends itself so that systemd starts it again (`Restart=always`). See [Trusted headers and fail-open](../proxies/#anti-spoofing) for the details, and the Traefik alternative.
+
+## Checklist
+
+Before you set `shadow_mode = false`:
+
+- [ ] `sudo haldir doctor` says `HEALTHY`, and its `daemon` line says `reachable`.
+- [ ] `haldir_check_decisions_total` grows with real traffic.
+- [ ] The log has no `a check came from a proxy that is not in trusted_proxies`, and `haldir_client_ip_headers_differ_total` stays flat.
+- [ ] The soak ran for at least 24 hours, over your busiest hours and scheduled jobs.
+- [ ] Every visitor in `haldir top` and `haldir report` that you know is in `allowlist_cidrs`, and `haldir check --ip` confirms it.
+- [ ] The soak report says `GO`, or you have read every `REVIEW` item.
+- [ ] `[waf] mode` is what you want on day one (`detect` to change one thing at a time).
+- [ ] In `forward_auth` with bait on, `/robots.txt` has the `Disallow:` line in every `User-agent` group.
+- [ ] Your proxy fails open (not Traefik `forwardAuth`), or you accept errors while Haldir is down.
+- [ ] You know the rollback commands above, and who runs them.
+
+After the switch:
+
+- [ ] `haldir status` shows `shadow=false`, and `haldir top` no longer says `WATCHING ONLY`.
+- [ ] You look at `haldir top` and `haldir bans list` a few times on the first day.
+- [ ] Prometheus has the [Haldir alerts](../cli/#prometheus-alerts), so a dead daemon or an undelivered ban pages someone.
+- [ ] Optional layers go on one at a time, each with its own soak.

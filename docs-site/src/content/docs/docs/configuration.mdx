@@ -1,0 +1,386 @@
+---
+title: Configuration reference
+description: 'Every key of haldir.toml, taken from the source code: type, default, valid range, what it does, and whether a SIGHUP reload applies it or it needs a restart.'
+head:
+  - tag: title
+    content: 'haldir.toml configuration reference: every key, default and reload rule'
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Haldir reads one TOML file, `haldir.toml`. `haldir run --config <path>` needs the path. The installer (`install.sh --systemd`) writes `/etc/haldir/haldir.toml`, and every other command looks for `./haldir.toml`, then `/etc/haldir/haldir.toml`.
+
+Check a file with `haldir doctor`. `haldir reload` (also what `systemctl reload haldir` runs) checks the file first, then sends `SIGHUP` and waits for the daemon's answer. On `SIGHUP` most settings apply at once, but listeners, `[storage]`, `[enforce]` and a few other sections need a restart: see the **Reload** column and the notes below, or [Reload without downtime](../cli/#sighup).
+
+Most people do not write this file by hand. They start from `haldir init --auto`, which looks at your proxy and stack, or from `haldir init --profile default|wordpress|api|mcp|k8s`, and then change a few keys.
+
+## How to read this page
+
+- **Every key is optional.** A missing key takes the default shown. An empty file is valid.
+- **Unknown keys are errors.** Every section rejects names it does not know, so a typo fails at startup instead of being ignored.
+- **Addresses and networks.** `*_listen_addr` keys take `"host:port"`. CIDR lists take strings such as `"203.0.113.0/24"` or `"2001:db8::/48"`.
+- **Secrets never go in the file.** A key ending in `_env` names an environment variable. Haldir also reads `<NAME>_FILE` (a path to a file holding the secret), except for the LLM API keys, which are read from the variable only.
+- **Reload.** "Reload" means a `SIGHUP` applies the new value. "Restart" means the daemon keeps the old value and logs the key until you restart it (`haldir_config_restart_required` counts them).
+
+## Minimal config
+
+The smallest useful file: Haldir behind a reverse proxy that asks it about every request, watching only.
+
+```toml title="haldir.toml (minimal)"
+mode = "forward_auth"
+shadow_mode = true            # record what would happen, ban nobody
+
+[http]
+listen_addr = "127.0.0.1:8080"
+check_listen_addr = "127.0.0.1:9091"
+```
+
+Haldir also needs its canary secret: `HALDIR_CANARY_SECRET` (or `HALDIR_CANARY_SECRET_FILE`), or the `haldir-node.key` that `haldir init` writes next to the database.
+
+## Production example
+
+A forward-auth setup that bans, with the WAF, the firewall and a SIEM log. It is close to what `haldir init --auto` writes for nginx or Caddy.
+
+```toml title="haldir.toml (production, forward_auth)"
+mode = "forward_auth"
+shadow_mode = false
+allowlist_cidrs = ["203.0.113.10/32"]          # your own address and load balancers
+trusted_proxies = ["127.0.0.1/8", "::1/128"]
+nat_safe_inline_blocking = true                # ban a session, not everyone behind one NAT address
+
+[http]
+listen_addr = "127.0.0.1:8080"
+admin_listen_addr = "127.0.0.1:9090"
+check_listen_addr = "127.0.0.1:9091"
+allowed_origin = "https://www.example.com"
+exploit_traps = true
+maze_template = "enterprise"
+tarpit_sink = "stealth"
+
+[waf]
+enabled = true
+mode = "tarpit"
+
+[ssh]
+host_key_path = "/var/lib/haldir/ssh_host_ed25519_key"
+
+[storage]
+sqlite_path = "/var/lib/haldir/haldir.db"
+
+[enforce]
+firewall_backend = "nftables"
+firewall_dry_run = false                       # allowlist yourself first
+ipv6_prefix_ban_len = 64
+
+[observability]
+audit_jsonl_path = "/var/lib/haldir/audit.jsonl"
+```
+
+## Top-level keys
+
+These keys come before the first `[section]`. They set the deployment mode and who may be banned. See [Detection](../detection/) and [Reverse proxies](../proxies/).
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `mode` | string | `"standalone"` | Restart | How Haldir sits in your stack: `"standalone"`, `"inline"` (proxy in front of the app) or `"forward_auth"` (the proxy asks Haldir about each request) |
+| `shadow_mode` | bool | `false` in `standalone`, `true` in `inline` and `forward_auth` | Reload | Record what Haldir would do and ban nobody. Also forces `[waf]` and response DLP to `"detect"` |
+| `allowlist_cidrs` | CIDR list | `[]` | Reload | Addresses that are never banned or inspected |
+| `trusted_proxies` | CIDR list | `["127.0.0.1/8", "::1/128"]` | Reload | Proxies whose client-address headers are believed |
+| `nat_safe_inline_blocking` | bool | `false` | Reload | In `inline` and `forward_auth`, ban a session (address plus header fingerprint) instead of the whole address |
+| `heuristic_blocking` | bool | `false` | Reload | In `inline` and `forward_auth`, let request timing alone ban a scanner, without a canary |
+| `standalone_scanner_xdp_drop` | bool | `true` | Reload | In `standalone`, drop visitors whose timing marks them as scanners |
+| `blocked_ai_sink` | string | `"tarpit"` | Reload | What an AI agent gets after touching a hard canary: `"tarpit"` (the maze) or `"drop"` |
+| `inline_decision_timeout_ms` | integer | `10` | n/a | Must be above 0. Accepted and checked, but the current daemon does not use it |
+
+<Aside type="note" title="shadow_mode depends on mode">
+Leave `shadow_mode` out and it follows `mode`: `inline` and `forward_auth` start in shadow mode, `standalone` does not. `haldir init` always writes `shadow_mode = false`. Turning shadow mode on with a reload stops new bans only; bans already in force stay.
+</Aside>
+
+## `[http]`
+
+The web side: listeners, the inline proxy, the maze, hidden bait and TLS. See [Reverse proxies](../proxies/#listeners) for the listeners and [Detection](../detection/#zero-llm-maze) for the maze.
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | Restart | Turns every HTTP listener on or off |
+| `listen_addr` | string | `"0.0.0.0:8080"` | Restart | Main listener: the maze, and the inline proxy in `inline` mode |
+| `admin_listen_addr` | string | `"127.0.0.1:9090"` | Restart | Control plane: `/metrics`, `/_haldir/ingest/*`, `/_haldir/admin/*` |
+| `check_listen_addr` | string | unset | Restart | Separate listener for `/_haldir/check*`. Unset, the checks are served on `admin_listen_addr`. Must differ from the other two |
+| `check_unix_socket` | string | unset | Restart | Also serve the checks on a Unix socket. Absolute path, at most 100 bytes, no `..` |
+| `upstream_url` | string | unset | Restart | Your app, for `inline` mode |
+| `preserve_host` | bool | `false` | Reload | In `inline` mode, pass the visitor's `Host` header to the app |
+| `client_ip_header` | string | unset | Reload | The only header believed for the visitor's address: `"X-Haldir-Client-IP"`, `"X-Forwarded-For"` or `"X-Real-IP"`. Unset, the first one present counts, in that order |
+| `proxy_protocol_v2` | bool | `false` | Restart | Expect a PROXY protocol v2 header on `listen_addr` (HAProxy) |
+| `maze_template` | string | `"enterprise"` | Reload | What the maze pages pretend to be: `"enterprise"`, `"wordpress"`, `"openapi"`, `"graphql"` or `"admin"` |
+| `tarpit_sink` | string | `"off"` | Reload | The Cognitive Goal-Sink mode of the maze: `"off"`, `"stealth"`, `"tetris"` or `"adaptive"`. See [Parallel deception](../parallel-deception/#cognitive-goal-sink) |
+| `inject_web_canaries` | bool | `false` | Reload | Add hidden bait to pages and headers |
+| `inject_json_canaries` | bool | `false` | Reload | Also add a small bait object to inline JSON responses |
+| `exploit_traps` | bool | `false` | Reload | Answer exploit probes with decoys. See [Exploit traps](../waf-sinks/#exploit-traps) |
+| `wp_users_decoy` | bool | `false` | Reload | Answer WordPress user enumeration with a fake user list |
+| `auto_camouflage` | bool | `false` | Reload | Make the maze copy your site's title, styles and `Server` header |
+| `camouflage_probe_url` | string | unset | Reload | Page fetched for camouflage. Unset, `upstream_url`, then `allowed_origin` |
+| `allowed_origin` | string | `"http://127.0.0.1:8080"` | Reload | The only origin that absolute links in decoy output may point to |
+| `tls_cert_path` | string | unset | Reload (paths) / Restart (on or off) | TLS certificate for `listen_addr`. Set together with `tls_key_path` |
+| `tls_key_path` | string | unset | Reload (paths) / Restart (on or off) | TLS private key for `listen_addr` |
+
+<details>
+<summary>Advanced keys: capacity, timeouts, protocols and the peer mesh</summary>
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `inline_proxy_permits` | integer | `1024` | Restart | Requests the inline proxy handles at once. Must be above 0; lowered when memory is short |
+| `max_connections_per_ip` | integer | `64` | Restart | Open connections per client address. Must be above 0 |
+| `tarpit_permits` | integer | `256` | Restart | Visitors in the maze at once. Must be above 0 |
+| `tarpit_max_body_bytes` | integer | `32768` | Reload | Largest maze page, in bytes. Must be above 0 |
+| `tarpit_idle_timeout_secs` | integer | `30` | Reload | Idle time before a maze connection is closed. Must be above 0 |
+| `upstream_header_timeout_secs` | integer | `15` | Reload | How long the inline proxy waits for the app's response headers. `1` to `600` |
+| `bait_path_prefix` | string | unset (derived per node) | Reload | Path prefix for bait links. Starts with `/`, 2 to 64 safe characters, no `..`, `?` or spaces |
+| `enable_http2` | bool | `true` | Restart | Accept HTTP/2 |
+| `enable_http3` | bool | `false` | Restart | Accept HTTP/3 over QUIC. Needs `tls_cert_path` and `tls_key_path` |
+| `http3_listen_addr` | string | unset (`listen_addr`) | Restart | UDP address for HTTP/3 |
+| `enable_websocket` | bool | `true` | Reload | Pass WebSocket upgrades through in `inline` mode |
+| `peer_listen_addr` | string | unset | Restart | Listener for other Haldir nodes. Needs `enforce.peer_secret_env`. See [Ban sinks](../waf-sinks/#outbox-sinks) |
+| `peer_allowed_cidrs` | CIDR list | `[]` | Reload | Addresses allowed to reach `peer_listen_addr`. Empty admits every address |
+| `peer_tls_cert_path` | string | unset | Reload (paths) / Restart (on or off) | TLS certificate for the peer listener. Needs `peer_listen_addr`; set together with `peer_tls_key_path` |
+| `peer_tls_key_path` | string | unset | Reload (paths) / Restart (on or off) | TLS private key for the peer listener |
+| `peer_tls_client_ca_path` | string | unset | Reload | CA that peer client certificates must chain to (mutual TLS). Needs the peer certificate and key |
+| `peer_ml_dsa_verify_keys` | string list | `[]` | Reload | Paths to peers' ML-DSA-65 public keys |
+| `peer_revoked_node_ids` | string list | `[]` | Reload | Peer node IDs to refuse |
+| `peer_tls_revoked_serials` | string list | `[]` | Reload | Peer certificate serials to refuse, in hex |
+
+</details>
+
+## `[waf]`
+
+The optional Zero-Rule WAF, which parses requests for injections instead of matching rule lists. Off by default. Every key applies on reload. See [Zero-Rule WAF](../zero-rule-waf/).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Turns the WAF on |
+| `mode` | string | `"tarpit"` | On a match: `"tarpit"` (the maze), `"detect"` (log only) or `"block"`. `shadow_mode = true` forces `"detect"` |
+| `exclude_paths` | string list | `[]` | Path prefixes the WAF skips. No blank entries |
+| `inspect_post_body_bytes` | integer | `8192` | Bytes of each write request body inspected, in `inline` mode. `0` to `65536`; `0` skips bodies |
+| `rate_limit_rpm` | integer | `120` | Requests per minute per client. `0` turns the limit off |
+| `script_probe_threshold` | integer | `6` | Different unknown scripts or probe files per client in 2 minutes before trapping. `0` to `32`; `0` turns it off |
+| `login_attempt_limit` | integer | `150` | Sign-in `POST`s per client in 24 hours. `0` to `10000`; `0` turns it off |
+| `response_dlp_enabled` | bool | `false` | Inspect app responses for leaked secrets and files (`inline` mode) |
+| `response_dlp_mode` | string | `"block"` | On a leak: `"block"`, `"tarpit"` or `"detect"`. `shadow_mode = true` forces `"detect"` |
+
+<details>
+<summary>Advanced keys: detectors and sign-in paths</summary>
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `syntactic_sqli` | bool | `true` | SQL injection detector |
+| `syntactic_xss` | bool | `true` | Cross-site scripting detector |
+| `syntactic_shell` | bool | `true` | Shell command injection detector |
+| `syntactic_xxe` | bool | `true` | XML external entity detector |
+| `syntactic_ssti` | bool | `true` | Server-side template injection detector |
+| `syntactic_nosqli` | bool | `true` | NoSQL operator injection detector |
+| `inspect_multipart` | bool | `true` | Inspect text fields and file names of `multipart/form-data` |
+| `protocol_anomalies` | bool | `true` | Detect spoofed headers, parameter pollution and HTTP/1.0 contradictions |
+| `login_paths` | string list | `["login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login"]` | Sign-in paths counted by `login_attempt_limit`. Setting it replaces the list |
+| `login_extra_paths` | string list | `[]` | Sign-in paths added to `login_paths` |
+| `login_observe_paths` | string list | `["xmlrpc"]` | Paths counted and reported, never blocked |
+| `response_dlp_max_bytes` | integer | `65536` | Bytes of each response inspected. At most `262144` |
+
+Each `login_*` list takes at most 64 entries: a bare name (`"login"`) or a full path (`"/account/login"`), with no `?`, `#`, `%`, `;`, `*` or `\`.
+
+</details>
+
+## `[ssh]`
+
+The fake SSH server, a honeypot that plays an Ubuntu machine. It is **on by default** on port 2222. See [Parallel deception](../parallel-deception/#parallel-deception).
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | Restart | Turns the fake SSH server on or off |
+| `listen_addr` | string | `"0.0.0.0:2222"` | Restart | Where it listens |
+| `banner` | string | `"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20"` | Restart | Version string sent to clients. Must not be empty |
+| `host_key_path` | string | `"data/ssh_host_ed25519_key"` | Restart | Host key file |
+| `proxy_protocol_v2` | bool | `false` | Restart | Expect a PROXY protocol v2 header |
+| `reject_first_n_auth_attempts` | integer | `1` | Reload | Sign-in attempts refused before a decoy password works |
+| `accepted_credentials` | string list | `[]` | Reload | Decoy `"user:password"` pairs. Empty, each node picks 2 weak ones. User 1 to 32 of `a-z A-Z 0-9 . _ -`; password 1 to 64 printable characters |
+| `allow_any_publickey` | bool | `false` | Reload | Accept any SSH key. Off, only canary keys are accepted, as a real server would refuse the rest |
+| `ssh_tarpit_permits` | integer | `128` | Restart | SSH sessions at once. Must be above 0 |
+| `max_session_duration_secs` | integer | `600` | Restart | Longest session, in seconds. Must be above 0 |
+
+## `[storage]`
+
+The SQLite database that keeps bans, canaries, events and the delivery queue. Every key needs a restart. See [CLI](../cli/).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `sqlite_path` | string | `"data/haldir.db"` | Database file. A relative path is taken next to the config file. Its directory is also where Haldir looks for key files |
+| `busy_timeout_ms` | integer | `5000` | How long to wait for a locked database. Must be above 0 |
+| `retention_days` | integer | `30` | Days events are kept. Must be above 0 |
+| `prune_interval_secs` | integer | `3600` | How often old rows are deleted. Must be above 0 |
+| `max_event_rows` | integer | `0` | Newest rows kept in each event table, whatever their age. `0` (no cap) or at least `1000` |
+
+## `[canary]`
+
+The key that signs canaries, and the secret that signs admin and ingest requests. Every key applies on reload, and the secrets are read again. See [Rotating the canary key](../cli/#secrets).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `active_key_version` | integer | `1` | Key version used for new canaries (`0` to `255`) |
+| `secret_env` | string | `"HALDIR_CANARY_SECRET"` | Variable with the canary key. Unset in the environment, `<data dir>/haldir-node.key` is used |
+| `previous_secrets_env` | string | unset | Variable with old keys that still verify: `"1:<secret>,2:<secret>"` |
+| `ingest_secret_env` | string | `"HALDIR_INGEST_SECRET"` | Variable with the secret for `/_haldir/ingest/*` and `/_haldir/admin/*` |
+| `route_prefix` | string | `"/_internal/canary"` | Path prefix of route canaries made by `haldir canary generate`. Must start with `/` |
+
+## `[classifier]`
+
+How visitors are classified by timing, and how long bans last. Every key applies on reload. See [Detection](../detection/).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `block_ttl_secs` | integer | `3600` | Length of a first drop ban, in seconds. Must be above 0 |
+| `tarpit_ttl_secs` | integer | `1800` | Length of a first tarpit ban, in seconds. Must be above 0 |
+| `max_ttl_secs` | integer | `86400` | Longest ban. Each repeat offence doubles the length up to this. At least `block_ttl_secs` and `tarpit_ttl_secs` |
+| `offense_decay_secs` | integer | `86400` | Quiet time after a ban before earlier offences are forgotten. `1` to `2592000` (30 days) |
+| `nat_escalation_sessions` | integer | `3` | Tripped sessions from one address before the whole address (or IPv6 prefix) is tarpitted. Needs `nat_safe_inline_blocking`; `0` turns it off |
+| `scanner_median_interval_ms` | integer | `150` | Median gap between requests below which a visitor counts as a scanner. Must be above 0 |
+| `scanner_min_events` | integer | `5` | Requests needed before the scanner check. At least `2`; above `inter_arrival_window` it is lowered to it, and `haldir doctor` warns |
+| `ai_pause_min_ms` | integer | `1500` | A gap at least this long counts as an agent's thinking pause. Must be above 0 |
+| `ai_burst_max_ms` | integer | `200` | Gaps at most this long after a pause count as a burst. Must be above 0 |
+| `inter_arrival_window` | integer | `16` | Request gaps remembered per visitor. At least `4` |
+
+## `[enforce]`
+
+Where bans go beyond Haldir itself: the OS firewall, Linux XDP, webhooks, alerts, Cloudflare, CrowdSec and other Haldir nodes. Every key needs a restart; the secrets they name are read again on reload. See [WAF bridge and sinks](../waf-sinks/).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `firewall_backend` | string | `"none"` | OS firewall to add bans to: `"none"`, `"nftables"` or `"pf"` |
+| `firewall_dry_run` | bool | `true` | Only log the firewall commands |
+| `ebpf_enabled` | bool | `false` | Drop banned addresses with Linux XDP |
+| `ebpf_interfaces` | string list | `[]` | Network interfaces to attach XDP to |
+| `ebpf_program_path` | string | unset | XDP program to load. Unset, Haldir only opens maps already pinned. With `ebpf_enabled`, needs an interface |
+| `ipv6_prefix_ban_len` | integer | unset | Ban IPv6 addresses by prefix of this length (`16` to `128`), such as `64` |
+| `webhook_url` | string | unset | Signed webhook for every ban. Needs a readable `webhook_secret_env` |
+| `webhook_secret_env` | string | unset | Variable with the webhook signing secret |
+| `alert_webhook_url` | string | unset | Slack, Discord or OCSF alert receiver |
+| `alert_webhook_url_env` | string | unset | Variable holding the alert URL, to keep it out of the file |
+| `alert_format` | string | unset | `"slack"`, `"discord"` or `"ocsf"`. Required when an alert URL is set |
+| `cloudflare_account_id` | string | unset | Cloudflare account for the ban list. Set with `cloudflare_list_id` and `cloudflare_api_token_env` |
+| `cloudflare_list_id` | string | unset | Cloudflare IP list to add bans to |
+| `cloudflare_api_token_env` | string | unset | Variable with the Cloudflare API token |
+| `crowdsec_lapi_url` | string | unset | CrowdSec local API. Set with `crowdsec_api_key_env` |
+| `crowdsec_api_key_env` | string | unset | Variable with the CrowdSec API key |
+| `peer_urls` | string list | `[]` | Other Haldir nodes to share bans with. At most 32; needs `peer_secret_env` |
+| `peer_secret_env` | string | unset | Variable with the shared peer secret. Unset in the environment, `<data dir>/haldir-peer.key` is used |
+
+<details>
+<summary>Advanced keys: timeouts, retries, peer TLS and XDP</summary>
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `webhook_timeout_ms` | integer | `3000` | Webhook request timeout. Must be above 0 |
+| `webhook_send_unbans` | bool | `false` | Also send a signed event when a ban is lifted |
+| `alert_auth_header_env` | string | unset | Variable with an `Authorization` header for the alert receiver |
+| `cloudflare_api_base_url` | string | unset | Other Cloudflare API base URL |
+| `peer_timeout_ms` | integer | `3000` | Peer request timeout. Must be above 0 |
+| `peer_ca_cert_path` | string | unset | CA that peer server certificates must chain to |
+| `peer_client_cert_path` | string | unset | Client certificate for requests to peers. Set together with `peer_client_key_path` |
+| `peer_client_key_path` | string | unset | Client private key for requests to peers |
+| `peer_anti_entropy_secs` | integer | `300` | How often to fetch a ban snapshot from peers. `0` checks health only |
+| `peer_self_heal_dead_letters` | bool | `true` | Resend unexpired undelivered bans when a peer comes back |
+| `ebpf_pin_path` | string | `"/sys/fs/bpf/haldir"` | Where the XDP maps are pinned |
+| `ebpf_interface` | string | unset | Older single-interface form, merged with `ebpf_interfaces` |
+| `outbox_max_attempts` | integer | `10` | Delivery attempts before a ban goes to dead letters. Must be above 0 |
+| `outbox_initial_backoff_ms` | integer | `500` | First retry delay. Must be above 0 |
+| `outbox_max_backoff_ms` | integer | `60000` | Longest retry delay. At least `outbox_initial_backoff_ms` |
+
+</details>
+
+## `[observability]`
+
+Logs, the audit file for your SIEM, and Prometheus metrics. Every key needs a restart. See [SIEM logging](../waf-sinks/#siem-logging).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `log_format` | string | `"json"` | `"json"` (one flat line per event) or `"pretty"` |
+| `log_level` | string | `"info"` | Log filter, such as `"info"` or `"info,haldir_http=debug"`. `RUST_LOG` overrides it |
+| `metrics_enabled` | bool | `true` | Serve `/metrics` on `http.admin_listen_addr`. `haldir reload` needs it to confirm a reload |
+| `audit_jsonl_path` | string | unset | Audit log file (mode `0600`), rotated by size |
+| `audit_max_bytes` | integer | `52428800` (50 MiB) | Size at which the audit log rotates. Must be above 0 |
+| `audit_max_backups` | integer | `5` | Rotated files kept. At most `100` |
+
+## `[sentinel]`
+
+The optional behavioral sidecar `haldir-sentinel`, which scores sessions with a small model. Off by default. See [Edge AI Sentinel](../sentinel/).
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | Restart | Turns Sentinel on |
+| `mode` | string | `"shadow"` | Reload | `"shadow"` logs verdicts; `"tarpit"` sends sessions above `tarpit_threshold` to the maze |
+| `socket_path` | string | `"/run/haldir/sentinel.sock"` | Restart | Unix socket shared with the sidecar |
+| `secret_env` | string | `"HALDIR_SENTINEL_SECRET"` | Restart | Variable with the shared secret. Also `<data dir>/haldir-sentinel.key`. The secret itself is read again on reload |
+| `shadow_threshold` | float | `0.75` | Reload | Lowest score that is logged. At least `0.50` and at most `tarpit_threshold` |
+| `tarpit_threshold` | float | `0.92` | Reload | Lowest score that is tarpitted. At most `0.999` |
+| `anomaly_enforce` | bool | `false` | Reload | Also act on "anomaly only" verdicts in `"tarpit"` mode |
+| `anomaly_mse_threshold` | float | `0.0` | Reload | Anomaly cut-off. `0.0` uses the one stored in the model; must be `0.0` or more |
+| `min_window_events` | integer | `6` | Reload | Requests before a session is judged. `4` to `32` |
+| `tarpit_ttl_secs` | integer | `1800` | Reload | Length of a Sentinel tarpit, capped by `classifier.max_ttl_secs`. Must be above 0 |
+| `queue_capacity` | integer | `2048` | Restart | Queue to the sidecar; when full, events are dropped. `64` to `16384` |
+
+## `[decoy_services]`
+
+Fake Redis, MySQL, PostgreSQL and Elasticsearch servers. Off by default. Every key needs a restart. See [Network decoy services](../parallel-deception/#parallel-deception).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Turns the decoy services on. Needs at least one address below |
+| `redis_listen_addr` | string | unset | Address of the fake Redis |
+| `mysql_listen_addr` | string | unset | Address of the fake MySQL (MariaDB) |
+| `postgres_listen_addr` | string | unset | Address of the fake PostgreSQL |
+| `elasticsearch_listen_addr` | string | unset | Address of the fake Elasticsearch |
+| `max_connections` | integer | `64` | Connections across all decoy listeners. Must be above 0 |
+| `max_connections_per_ip` | integer | `8` | Connections per client address. Must be above 0 |
+| `idle_timeout_secs` | integer | `15` | Idle time before a session is closed. Must be above 0 |
+
+## `[tetragon]`
+
+Kernel events from Cilium Tetragon: canary files opened on the host, and programs killed or reported by its policies. Off by default. Every key needs a restart. See [Cilium Tetragon](../waf-sinks/#xdp-tetragon).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Turns Tetragon ingestion on. Set one of the two sources too, or no events arrive |
+| `grpc_endpoint` | string | unset | Tetragon gRPC address, such as `"unix:///var/run/tetragon/tetragon.sock"` |
+| `json_log_path` | string | unset | Tetragon JSON log file to follow |
+| `canary_path_prefixes` | string list | `["/etc/haldir-canary", "/srv/haldir-canary"]` | Opening a file below these isolates the workload. Absolute paths, not `/` |
+| `sigkill_policies` | string list | `["haldir-canary-sigkill", "haldir-anti-rce-enforce", "haldir-anti-privesc-enforce"]` | Policies whose kills isolate the workload |
+| `detect_policies` | string list | `["haldir-kernel-deception", "haldir-anti-rce", "haldir-anti-privesc", "haldir-planted-canaries"]` | Policies that are only recorded |
+
+## `[llm]`
+
+An optional OpenAI-compatible model that writes some maze and shell answers. Off by default; the maze needs no model. Every key needs a restart. See [The maze](../detection/#zero-llm-maze).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Turns the LLM on |
+| `tier1_endpoint` | string | unset | Fast model's API URL. Set together with `tier1_model` |
+| `tier1_model` | string | unset | Fast model's name |
+| `tier1_api_key_env` | string | unset | Variable with the fast model's API key |
+| `tier1_timeout_ms` | integer | `1500` | Fast model timeout. Must be above 0 |
+| `tier2_endpoint` | string | unset | Stronger model's API URL, for deep sessions. Set together with `tier2_model` |
+| `tier2_model` | string | unset | Stronger model's name |
+| `tier2_api_key_env` | string | unset | Variable with the stronger model's API key |
+| `tier2_timeout_ms` | integer | `4000` | Stronger model timeout. Must be above 0 |
+| `max_input_bytes` | integer | `8192` | Largest prompt sent. Must be above 0 |
+| `max_output_tokens` | integer | `512` | Largest answer asked for. Must be above 0 |
+| `circuit_breaker_threshold` | integer | `3` | Failures in a row before the model is skipped. Must be above 0 |
+| `circuit_breaker_cooldown_secs` | integer | `30` | How long it is skipped. Must be above 0 |
+
+## `[router]`
+
+Cost limits for `[llm]`: how many calls at once and how many tokens per session. Every key needs a restart. See [The maze](../detection/#zero-llm-maze).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `max_concurrent_llm_tier1` | integer | `4` | Fast-model calls at once |
+| `max_concurrent_llm_tier2` | integer | `1` | Stronger-model calls at once |
+| `max_session_tokens_tier1` | integer | `8192` | Fast-model tokens per session, estimated per call |
+| `max_session_tokens_tier2` | integer | `16384` | Stronger-model tokens per session, estimated per call |
+| `tier2_min_turn_depth` | integer | `6` | Turns in a session before the stronger model is used |

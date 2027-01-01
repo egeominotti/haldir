@@ -16,13 +16,13 @@ Haldir is a self-hosted proxy that catches AI hacking agents and traps them in a
 
 It works in three steps:
 
-- **Catch:** a hidden instruction that only AI agents read and obey, plus canaries (fake secrets that only an attacker would ever use) and decoys such as a fake `.git/config`, `.aws/credentials`, logs, admin APIs, MCP tools and SSH.
-- **Trap:** an endless, deterministic maze of fake pages that burns the attacker's tokens and time and poisons their report. It makes zero LLM calls. Agents that reason their way out of a plain maze get the [Cognitive Goal-Sink](../detection/#cognitive-goal-sink), a maze mode with a goal that is never reached.
+- **Catch:** hidden bait that no person sees, so whoever acts on it is a program reading the page source, plus canaries (fake secrets that only an attacker would ever use) and decoys such as a fake `.git/config`, `.aws/credentials`, logs, admin APIs, MCP tools and SSH.
+- **Trap:** an endless, deterministic maze of fake pages that burns the attacker's tokens and time and poisons their report. It makes zero LLM calls. For agents that reason their way out of a plain maze there is the optional [Cognitive Goal-Sink](../detection/#cognitive-goal-sink) (`http.tarpit_sink`, default `off`), a maze mode with a goal that is never reached.
 - **Block:** bans by IP, session or IPv6 /64, shared across nodes, with an optional XDP drop at wire speed and an optional [Zero-Rule WAF](../zero-rule-waf/).
 
 ## Will Haldir block Googlebot or real users?
 
-No, not by design. People never see the bait, and crawlers that obey `/robots.txt`, as Googlebot does, are told to stay out of the traps. In the recorded benchmark, 0 of 150 benign requests were blocked, and you can prove it on your own traffic first with `shadow_mode = true`.
+No, not by design. People never see the bait, and crawlers that obey `/robots.txt`, as Googlebot does, are told to stay out of the traps. In the recorded benchmark, 0 of 150 benign requests were blocked. Still, start in shadow mode (`shadow_mode = true`) and check your own traffic first: a fresh install writes `shadow_mode = false` and blocks from the first request. The [rollout guide](../rollout/) shows how.
 
 Details:
 
@@ -30,7 +30,7 @@ Details:
 - In `inline` mode, Haldir adds a `Disallow:` rule for the traps to every group of `/robots.txt`; in `forward_auth` [you add it yourself](../detection/#discovery-bait).
 - An assistant or crawler that ignores `/robots.txt` can end up in a trap, even if it means no harm.
 - Any address in `allowlist_cidrs` is exempt from every tarpit and drop.
-- In the recorded Haldir-Bench run, none of 150 benign requests (16 of them with the user agent of Googlebot, 18 from a shared address) was blocked. That is [no proof for your site](../benchmarks/#false-positives), so start with `shadow_mode = true`. See [Benchmarks & Proofs](../benchmarks/).
+- In the recorded Haldir-Bench run, none of 150 benign requests (16 of them with the user agent of Googlebot, 18 from a shared address) was blocked. That is [no proof for your site](../benchmarks/#false-positives), so start with `shadow_mode = true` and follow the [rollout guide](../rollout/).
 - One setting to check if your site moved from `.php` or `.aspx` addresses and redirects them: with `[waf]` on, a crawler that asks for six old ones within two minutes is contained, so set [`script_probe_threshold = 0`](../zero-rule-waf/) or exclude them.
 
 ## Do I need an LLM or a GPU?
@@ -43,7 +43,7 @@ Maze pages are computed from the request path, the secret of the node and the da
 
 The software is free. It takes about 10–18 MiB of memory and handles ~67k checks/s over TCP (~79k over a Unix socket) on 2 CPU cores.
 
-Details: the binary is ~14.7 MiB (PGO static Linux build), plus an optional ~369 KiB `haldir-sentinel` sidecar that uses about 5 MiB of memory (PSS). Median latency is about 1 ms over TCP and a little less over the Unix socket, with the Zero-Rule WAF, exploit traps and Landlock enabled. A clean canary scan takes ~140 ns, and the exploit traps allocate no heap memory. The exact measurements are on [Benchmarks & Proofs](../benchmarks/#throughput).
+Details: the binary is ~14.7 MiB (PGO static Linux build), plus an optional ~369 KiB `haldir-sentinel` sidecar that uses about 5 MiB of memory (PSS). Median latency is about 1 ms over TCP and a little less over the Unix socket, with the Zero-Rule WAF, exploit traps and Landlock enabled. The exploit traps allocate no heap memory. The exact measurements are on [Benchmarks & Proofs](../benchmarks/#throughput).
 
 ## Does it replace my WAF?
 
@@ -51,10 +51,9 @@ It can work next to your WAF or bring its own. Haldir catches what a WAF is not 
 
 Details:
 
-- **Built-in:** the Zero-Rule WAF (`[waf]`, `enabled = false` by default) detects SQLi, XSS and shell injection by grammar (pure Sans-IO lexers) instead of regex rule sets, so there is no CRS to maintain. It adds protocol anomaly checks, bounded streaming POST inspection (8–64 KiB) and `AdaptiveRateGuard`, and defaults to `mode = "tarpit"`.
-- **Your WAF:** if you run Coraza, ModSecurity or Cloudflare, post signed alerts (HMAC-SHA256) to `/_haldir/ingest/waf-alert`, and Haldir turns each alert into a tarpit or a drop.
-- **Where bans go:** Cloudflare IP Lists, CrowdSec, `nftables`, 1-click Linux XDP (`haldir-ebpf.o`), or Cilium Tetragon (`unix:///var/run/tetragon/tetragon.sock`).
-- **Logs:** flat top-level NDJSON, with built-in rotation of the `0600` `audit.jsonl`.
+- **Built-in:** the [Zero-Rule WAF](../zero-rule-waf/) (`[waf]`, `enabled = false` by default) recognizes SQLi, XSS and shell injection by their grammar instead of regex rule sets, so there is no rule set to maintain.
+- **Your WAF:** Coraza, ModSecurity or Cloudflare can post signed alerts to `/_haldir/ingest/waf-alert`, and Haldir turns each alert into a tarpit or a drop.
+- **Where bans go:** `nftables` or `pf`, Linux XDP (`haldir-ebpf.o`), Cloudflare IP Lists, CrowdSec, a signed webhook, and the other Haldir nodes. Cilium Tetragon is a source of kernel events for Haldir, not a place for bans.
 
 See [WAF Bridge & Sinks](../waf-sinks/).
 
@@ -85,16 +84,7 @@ The demo starts a real Haldir with a simulated AI agent, which follows the hidde
 
 By what the visitor does with things a person never sees. A browser shows none of the bait and a well-behaved crawler does not follow it, so a client that requests a trap path or reuses a decoy key has identified itself.
 
-Details: the bait has no fixed fingerprint. It rotates per node, per path and every 60 seconds:
-
-- a standard RFC 8288 `Link` header,
-- a neutral HTML comment that varies per node (`<!-- v:... ref:... -->`),
-- a schema.org JSON-LD block without links,
-- a `Disallow:` line in `/robots.txt`,
-- entries in `/llms.txt`, `/sitemap.xml` and `/.well-known/agent.json`,
-- an off-screen link,
-- an optional object in JSON answers (`http.inject_json_canaries`),
-- synthetic SourceMap v3, OpenAPI/GraphQL and internal API (`/admin/api/users`, `/internal/config`) decoys.
+Details: the bait has no fixed fingerprint. It varies per node and per path, and its tokens change every 60 seconds. It sits in a `Link` header, an HTML comment, an off-screen link, `/robots.txt`, `/llms.txt`, `/sitemap.xml` and `/.well-known/agent.json`; the full list is in [Hidden bait](../detection/#discovery-bait).
 
 Such a client is a program that reads what no person sees. Whether a language model drives it cannot be told from one request, so `haldir top` calls it "a program that reads the source of a page". See [Detection & Mazes](../detection/) and [Parallel Deception & Hardening](../parallel-deception/).
 
@@ -102,7 +92,7 @@ Such a client is a program that reads what no person sees. Whether a language mo
 
 Usually behind your existing reverse proxy. The proxy asks Haldir about each request and sends the bad ones to the maze; good requests go to your app as before.
 
-Details: the proxy asks on `127.0.0.1:9091/_haldir/check`, or over the local Unix domain socket `/run/haldir/check.sock` (`http.check_unix_socket`) to skip loopback TCP, and sends tarpit decisions to the maze listener on `127.0.0.1:8080`. Haldir can also run as an inline reverse proxy or standalone. Configs for Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
+Details: the proxy asks on `127.0.0.1:9091/_haldir/check` (`http.check_listen_addr`, as `haldir init` writes it), or over the local Unix domain socket `/run/haldir/check.sock` (`http.check_unix_socket`) to skip loopback TCP, and sends tarpit decisions to the maze listener (`http.listen_addr`, `127.0.0.1:8080` in a generated config). Haldir can also run as an inline reverse proxy or standalone. Configs for Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
 
 <ForwardAuth id="faq-fwdauth" />
 
@@ -116,7 +106,7 @@ Details: a check that fails inside Haldir answers allow and is counted in `haldi
 
 Yes. Set `shadow_mode = true`: Haldir records what it would have done and blocks nobody new.
 
-Details: in shadow mode Haldir records its decisions as `audit_only` events and keeps serving traffic normally. `inline` and `forward_auth` modes default to shadow mode when the key is not set. Watch the result with `haldir top`, which says `WATCHING ONLY` as long as nobody new is stopped, then set `shadow_mode = false` and reload with `SIGHUP`.
+Details: in shadow mode Haldir records its decisions as `audit_only` events and keeps serving traffic normally. `inline` and `forward_auth` modes default to shadow mode when the key is not set, but `haldir init` and the installer write `shadow_mode = false`, so change that line first. Watch the result with `haldir top`, which says `WATCHING ONLY` as long as nobody new is stopped, then set `shadow_mode = false` and run `haldir reload`. The [rollout guide](../rollout/) walks through it step by step.
 
 Shadow mode bans nobody new. Bans that are already in force go on until they end, also in the firewall, and `haldir doctor` and the log say how many there are.
 
@@ -138,33 +128,21 @@ haldir reload --config /etc/haldir/haldir.toml   # Docker Compose: docker compos
 - `pf`, Cloudflare and CrowdSec keep the entries that they already have until the ban ends. Lift those with `haldir unban <address or network>`.
 - No ban is deleted. Once you have put your own `allowlist_cidrs` back and reloaded, those that have not ended count again.
 
-If only a few visitors are concerned, `haldir bans list` and `haldir unban <address or network>` are enough.
+If only a few visitors are concerned, `haldir bans list` and `haldir unban <address or network>` are enough. To find out why they were stopped, see [Troubleshooting](../troubleshooting/).
 
 ## Does Haldir include behavioral AI detection for agents that ignore hidden bait?
 
-Yes, as an option. The [Edge AI Sentinel](../sentinel/) is a small sidecar that watches request patterns and can send stealthy bots into the maze, but it can never block anyone outright.
+Yes, as an option. The [Edge AI Sentinel](../sentinel/) is a small sidecar (~369 KiB) that watches request patterns and can send stealthy bots into the maze, but it can never block anyone outright (`DropIp`) or touch `allowlist_cidrs`. If it fails, Haldir carries on without it.
 
-Details:
-
-- **Small and self-contained:** a ~369 KiB static Linux musl binary in safe Rust, with no Python, ONNX or PyTorch.
-- **The model:** a custom INT8 neural network with about 2 million parameters, signed with ML-DSA-65, that scores a window of requests in under 2 ms on a CPU.
-- **No slowdown:** it talks to Haldir over a non-blocking local Unix socket, so it adds no measurable time to requests. If it fails, Haldir carries on without it (fail-open).
-- **What it catches:** stealthy Playwright/Firefox AI agents, scrapers that rotate user agents with human-like timing, and very slow credential stuffing with full headers. It spares shoppers behind corporate CGNAT (0% CGNAT false positives).
-- **What it can never do:** it is formally guaranteed to **never** hard-block (`DropIp`) or touch `allowlist_cidrs`.
-- **Your own data:** train a model offline on your Caddy logs with `haldir-sentinel-train`. Measured recall is on the [Benchmarks](../benchmarks/) and [Sentinel](../sentinel/) pages.
+Neither current model passes its recall gate yet, so keep `sentinel.mode = "shadow"` (the default). The measurements are on [Benchmarks](../benchmarks/#haldir-sentinel-trainer-v4-ab-results) and [Sentinel](../sentinel/).
 
 ## Can multiple Haldir servers share bans in real time (without Tailscale or a VPN)?
 
 Yes. Haldir servers form a mesh and share bans directly over public IPs or VPCs, so a ban on one node applies on all of them. No VPN, Tailscale or reverse proxy is required (Tailscale also works).
 
-Details:
+Peers talk over post-quantum mutual TLS 1.3 and sign their messages with `ML-DSA-65`. Create a Mesh CA with `haldir peer init-tls`, then enroll each node with `haldir peer pack` and `haldir peer apply` (joining needs a restart). After that, `haldir unban --cluster` lifts a ban everywhere, and `haldir peer revoke` plus `haldir reload` cuts off a compromised node without a restart.
 
-- **Security:** peers talk over post-quantum TLS 1.3 (NIST FIPS 203 `X25519MLKEM768`) with mandatory mutual TLS, and sign messages with NIST FIPS 204 `ML-DSA-65`.
-- **Setup:** create an offline Ed25519 Mesh CA with `haldir peer init-tls`, then enroll each node in 2 commands (`haldir peer pack` / `haldir peer apply`). Peers listen on `http.peer_listen_addr` (port 9092, which answers `404` on `/metrics` and `/_haldir/admin/*`).
-- **Catch-up:** new or wiped nodes catch up at boot and periodically via anti-entropy snapshots (`GET /_haldir/ingest/peer-snapshot`), and recovered peers requeue unexpired dead-letters (`peer_self_heal_dead_letters = true`).
-- **Operations:** `haldir unban --cluster` unbans fleet-wide in one command. `haldir peer revoke` + `haldir reload` cuts off a compromised certificate in the TLS 1.3 handshake without a restart. `haldir peer status` and `haldir report --fleet` show fleet health, certificate expiry, and stolen canaries replayed across servers.
-
-See [WAF Bridge & Sinks](../waf-sinks/#outbox-sinks).
+Setup and internals: [WAF Bridge & Sinks](../waf-sinks/#outbox-sinks). Commands: [CLI](../cli/#commands).
 
 ## What happens to scanners and post-compromise attackers?
 
@@ -172,11 +150,11 @@ They are contained, and their steps are linked into one story per attacker or ca
 
 Details: any of these triggers containment:
 
-- requests for planted decoy routes, SourceMap v3, OpenAPI/GraphQL, or fake internal API (`/admin/api/users`, `/internal/config`) decoys;
-- calls to the stateful MCP honeypot (5 tools, 3 resources, 2 prompts);
+- requests for planted decoy routes, SourceMap, OpenAPI/GraphQL or fake internal API decoys;
+- calls to the fake MCP server;
 - replays of canary credentials;
-- lateral-movement commands (`ssh`, `psql`, `redis-cli`, `mysql`) inside the Ubuntu 24.04 PQ-SSH honeypot (strict, 2 credentials);
+- lateral-movement commands (`ssh`, `psql`, `redis-cli`, `mysql`) inside the fake SSH machine;
 - reads of host file canaries planted with `haldir canary plant` (watched via Cilium Tetragon);
-- the optional Redis/MySQL/Elasticsearch `[decoy_services]`.
+- the optional Redis/MySQL/Elasticsearch/PostgreSQL `[decoy_services]`.
 
-Haldir correlates these events across layers and across IPs into **`CoordinatedCampaign`** clusters. On Linux `>= 5.13`, `haldir run` sandboxes itself with Landlock `ABI::V5` before its async runtime starts. See [Parallel Deception & Hardening](../parallel-deception/).
+`haldir report` links these events across layers and across IPs into campaigns. See [Traps beyond web pages](../detection/#multi-surface) and [Parallel Deception & Hardening](../parallel-deception/).

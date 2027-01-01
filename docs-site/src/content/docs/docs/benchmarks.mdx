@@ -38,7 +38,8 @@ Haldir-Bench is a zero-dependency Python suite. It tests a live, unmocked `haldi
 # Official full profile (150 benign reqs, 30 maze hops, 400 latency reqs)
 python3 bench/haldir-bench/haldir_bench.py --binary /usr/local/bin/haldir --full
 
-# Quick CI/CD gate (skip optional Nginx, fail if HQI < 90.0 or any disqualifier triggers)
+# Quick profile, the default (60 benign reqs, 15 maze hops, 100 latency reqs) as a CI/CD gate:
+# skip optional Nginx, fail if HQI < 90.0 (default 80.0) or any disqualifier triggers
 python3 bench/haldir-bench/haldir_bench.py --quick --no-nginx --min-hqi 90.0 \
   --out ./haldir-bench-report.json \
   --md ./haldir-bench-report.md
@@ -246,7 +247,8 @@ haldir eval --seed 1
 - **`HaldirSafety.tla`:** `InvZeroFalsePositiveBenign`, `InvAllowlistProtected`, `InvXdpAllowlistPrecedence`, `InvTarpitReachable`, `InvFailOpenInline`, `InvCanaryRevocationMonotonic`, `InvPassiveOnlyAlphabet`, `InvSentinelNeverBlocksDirectly`, `InvDetectPolicyNeverIsolates`, `PropEpochMonotonic`, `PropNothingOutlivesItsBan`.
 - **`HaldirRouter.tla`:** `InvBoundedLlmConcurrency`, `InvBoundedSessionBudget`, `InvBulkheadIsolation`, `InvInlineClientShare`, `PropBulkheadIndependence`, `InvNoScannerLlmSpend`, `LivenessOutboxDelivery`.
 - **`HaldirOutbox.tla`:** `InvAcceptedOnce`, `InvNothingDeliveredLate`, `LivenessNewCommandIsTried`, `LivenessHostGetsIt`, `LivenessEverySinkGetsIt`.
-- **`HaldirRelease.tla`:** `InvUnbannedEntryIsDue`, `InvLastingEntryIsDue`, `PropBanInForceIsKept`, `LivenessUnbannedLeaves`, `LivenessEndedLeaves`, `LivenessBanIsEverywhere`.
+- **`HaldirRelease.tla`:** `InvUnbannedEntryIsDue`, `InvLastingEntryIsDue`, `InvStraysAreLookedAt`, `PropBanInForceIsKept`, `LivenessUnbannedLeaves`, `LivenessEndedLeaves`, `LivenessBanIsEverywhere`.
+- **`HaldirOffense.tla`:** `InvHistoryDecays`, `InvEpochWithinHistory`, `InvRecentWithinBan`, `PropBurstIsOneOffence`, `PropRepeatOffenderEscalates`, `PropScopeNeverWidens`, `PropUnbanForgets`.
 - **`HaldirSafetyTrace.tla`:** code-to-model refinement of real Rust execution traces (`export_tla_trace`): `InvInitRefines`, `PropRefines`, `PropTraceCompletes`.
 
 </details>
@@ -271,7 +273,7 @@ haldir eval --seed 1
 | `haldir-core::classifier` | `verify_ipv6_prefix_tarpit_and_drop_cidr_invariants` | IPv6 prefix `TarpitCidr`/`DropCidr` preserves NAT-safe sessions, never turns IPv4/mapped into `/64`, and always truncates cleanly |
 | `haldir-core::classifier` | `verify_peer_sync_allowlist_and_action_safety` | Peer-to-peer threat sync enforces receiver `allowlist_cidrs` (`InvAllowlistProtected`), rejects node-local actions, caps TTL, and rejects publicly routable IPs for plain `http://` |
 | `haldir-core::classifier` | `verify_peer_revocation_and_anti_entropy_safety` | Mesh cert-serial and node_id revocation normalization and anti-entropy snapshot admission uphold `InvAllowlistProtected` and reject revoked, self, expired, or node-local bans |
-| `haldir-core::sentinel` | `verify_sentinel_never_blocks_directly_and_respects_allowlist` | Sentinel verdicts uphold `InvSentinelNeverBlocksDirectly` (never `DropIp`/`DropCidr`), honor `allowlist_cidrs`, and fall back from `/64` `TarpitCidr` to `TarpitIp` on narrower allowlist overlap |
+| `haldir-core::sentinel` | `verify_sentinel_verdict_allowlist_and_never_drop` | Sentinel verdicts uphold `InvSentinelNeverBlocksDirectly` (never `DropIp`/`DropCidr`), honor `allowlist_cidrs`, and fall back from `/64` `TarpitCidr` to `TarpitIp` on narrower allowlist overlap |
 | `haldir-core::router` | `verify_router_budget_never_overflows_or_exceeds` | Concurrency permits and session token budgets never overflow |
 | `haldir-core::vfs` | `verify_vfs_quotas_never_exceeded` | SSH decoy VFS writes stay within inode, byte, and depth quotas |
 | `haldir-core::waf` | 4 harnesses (`exclude_paths`, `rate_guard`, `time_bucket`, `script_probe_guard`) | Bounded WAF traversal exclusion, `AdaptiveRateGuard` & `ScriptProbeGuard` slot/dedup/capacity invariants, and panic-freedom |

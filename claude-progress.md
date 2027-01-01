@@ -2,6 +2,33 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Docs Fact-Check Against Code + Rollout, Troubleshooting & Configuration Pages (2027-01-01, docs-only)
+
+Checked every config key, default, flag, path, metric and snippet on the 10 docs pages against the Rust source (no cargo run: source reading only), and added three pages.
+
+- **New pages:**
+  - `docs/rollout` (shadow mode to blocking)
+  - `docs/troubleshooting` (problem, cause and fix, built from `haldir doctor` checks and real log strings)
+  - `docs/configuration` (all 181 `haldir.toml` keys, with defaults and ranges from serde/`Default`/validation, and reload vs restart from `compute_reload_diff` + `collect_restart_required`)
+- **Sidebar:** regrouped as Get started / Protect / Integrate / Operate (`astro.config.mjs`, `DOC_ORDER` in `src/lib/site.ts`). The new pages are added to the `pages.yml` checks.
+- **Key corrections** (these findings must not regress):
+  - `haldir init` / `install.sh --systemd` write `shadow_mode = false`, so a fresh install blocks from the first proxied request. The serde default (`true` for inline/forward_auth) applies only when the key is missing. README, Quickstart, FAQ and the rollout page now say to switch to shadow mode before connecting the proxy.
+  - `--auto` writes `[waf] enabled = true, mode = "tarpit"`. Shadow mode holds it at detect.
+  - Any change in `[enforce]`, `[tetragon]`, `[decoy_services]` or `[observability]` needs a restart, and so do several `[ssh]`/`[sentinel]`/`http.*` listener keys. SIGHUP does not apply them.
+  - No Sentinel model ships; operators train and sign their own.
+  - Maze pages derive from the node secret (keyed BLAKE3), the path and the time, not `ChaCha8Rng`. The maze template paths were corrected.
+  - The `sigkill_policies` default has 3 entries, including `haldir-anti-privesc-enforce`; setting the list replaces the default.
+  - `auto` is an `install.sh --profile` value only.
+  - Kani proof count is 22.
+- **Code oddities found, not changed (candidates for a code slice):**
+  - `inline_decision_timeout_ms` is validated but never read.
+  - `[tetragon]`/`[decoy_services]` are flagged restart-required, yet reload calls their `apply`.
+  - The built-in defaults `http.listen_addr = 0.0.0.0:8080` and `ssh.listen_addr = 0.0.0.0:2222` apply when the config omits them; only `haldir init` writes loopback.
+  - The HTTP/2 admin guard doesn't return `421` on a missing `:authority`.
+  - Setting `sigkill_policies` silently drops the default privesc policy.
+  - `install.sh --profile auto` has no .NET/PHP/Next.js markers, while `haldir init --auto` has them.
+- **Verification:** `npx astro build` passes (15 pages). 323 internal links and anchors are valid. The seven proxy snippets are byte-identical to the `install.sh` and `deploy/proxies/*` templates.
+
 ## Docs, README & Website Plain-Language Rewrite (2027-01-01, docs-only)
 
 Rewrote every user-facing surface around one message ("a self-hosted proxy that catches AI hacking agents and traps them in an endless maze of fake pages; no LLM on the defender side, nothing changes for real users") and three pillars: Catch / Trap / Block.

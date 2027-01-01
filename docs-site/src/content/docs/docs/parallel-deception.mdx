@@ -58,7 +58,7 @@ tarpit_sink = "off"   # "off" (default) | "stealth" | "tetris" | "adaptive"
 | `"tetris"` | An impossible Tetris challenge. It is a game and does not hide that. | You want to burn agent time openly. |
 | `"adaptive"` | `stealth` first, then a link into Tetris after 8 steps. | You want both. |
 
-- **Changes reload on `SIGHUP`** without a restart, and `haldir doctor` reports `sink=<mode>`.
+- **Changes reload on `SIGHUP`** without a restart, and `haldir doctor` reports `sink=<mode>`. The look of the regular maze pages is set separately, with `http.maze_template`.
 - **No LLM on your side:** every answer passes `PassiveOnlySanitizer::sanitize` and makes **zero defender LLM calls**, even with `llm.enabled = true`. `allowlist_cidrs` and the benign bypasses are checked before the Goal-Sink.
 - **Where it lives:** a pure Sans-IO state machine with constant memory (`crates/haldir-core/src/tarpit/sink_*.rs`, wired in `crates/haldir-http/src/tarpit_sink.rs`).
 
@@ -115,8 +115,8 @@ When an attacker goes beyond the web pages, seven passive layers take over. They
 | [1. Fake Ubuntu server](#1-fake-ubuntu-2404-lts-machine) | An SSH login into a believable Ubuntu 24.04 machine | The SSH honeypot on `ssh.listen_addr` (`haldir init` writes `127.0.0.1:2222`) |
 | [2. Lateral movement](#2-passive-ssh-lateral-movement-interceptor) | Realistic errors when pivoting to other hosts | Part of the SSH honeypot |
 | [3. Host canary files](#3-host-canary-files-haldir-canary-plant) | Decoy credential files on your real servers | Run `haldir canary plant` |
-| [4. Tetragon telemetry](#4-cilium-tetragon-kernel-telemetry) | Nothing: the kernel watches file reads and program starts | `tetragon.enabled = false` |
-| [5. Decoy services](#5-network-decoy-services-decoy_services) | Fake Redis, MySQL, PostgreSQL and Elasticsearch | `decoy_services.enabled = false` |
+| [4. Tetragon telemetry](#4-cilium-tetragon-kernel-telemetry) | Nothing: the kernel watches file reads and program starts | `tetragon.enabled = true` (off by default) |
+| [5. Decoy services](#5-network-decoy-services-decoy_services) | Fake Redis, MySQL, PostgreSQL and Elasticsearch | `decoy_services.enabled = true` (off by default) |
 | [6. Fake internal APIs](#6-fake-internal-apis) | `/admin/api/users` and `/internal/config` with planted keys | On the standalone `:8080` listener, and inline with `http.inject_web_canaries = true` |
 | [7. Kill-chain correlation](#7-kill-chain-correlation-across-layers-and-ips) | Nothing: it links all of the above into campaigns | Automatic, shown in `haldir report` and `haldir top` |
 
@@ -158,20 +158,15 @@ haldir canary plant \
 
 ### 4. Cilium Tetragon kernel telemetry
 
-Ship **`deploy/tetragon/haldir-kernel-deception.yaml`** alongside `haldir-tetragon` (`unix:///var/run/tetragon/tetragon.sock` gRPC or JSONL log tailing):
+Cilium Tetragon tells Haldir when a process on the host opens a planted canary file or starts a recon tool, so a break-in that bypasses the web pages still reaches the correlator. Only opening a file below `tetragon.canary_path_prefixes` isolates the workload; everything else is recorded.
 
-- **`security_file_open` hooks** detect reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/`, and planted credential file names (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`).
-- **`security_bprm_check` hooks** detect recon and pivot programs after a break-in (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`), including the files that `nc` and `mysql` link to on Debian and Ubuntu (`/nc.openbsd`, `/nc.traditional`, `/mariadb`).
-- **Passive by default:** it sends kernel forensic telemetry with `(binary, pid, uid)` to Haldir's correlator and never isolates a workload because of it. Only opening a file below `tetragon.canary_path_prefixes` (by default `/etc/haldir-canary` and `/srv/haldir-canary`) does.
-- **Optional enforcement:** pair it with `haldir tetragon emit-rce-policy --mode enforce --auto-detect` (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) to kill, with `SIGKILL` in the kernel: 0-day RCE shell and dropper spawns, execution from `/tmp`, `/dev/shm` and `/memfd:`, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation and webshell drops. The E2E suites saw 0% false positives across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn (with `CAP_SYS_ADMIN NotIn`), Nginx, Caddy, Apache2, Java OpenJDK 21 and Ruby 3.3.
-
-<Aside type="caution" title="Soak in detect mode before enforce">
-`enforce` also kills the shell that PHP `mail()`/`exec()` runs. Shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
-</Aside>
+Setup, the shipped TracingPolicies, the optional `SIGKILL` enforcement and its caveats are on [WAF bridge & sinks](../waf-sinks/#cilium-tetragon).
 
 ### 5. Network decoy services (`[decoy_services]`)
 
-Opt-in (`enabled = false` by default) TCP listeners in `crates/haldir-decoy` that play internal **Redis (`:6379`)**, **MySQL (`:3306`)**, **PostgreSQL wire v3 (`:5432`)** and **Elasticsearch (`:9200`)** services. They have global and per-IP connection caps and idle timeouts, reload on `SIGHUP` (`DecoyReloadHandle`), are fuzzed by 4 dedicated `cargo-fuzz` targets, and report to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`.
+Opt-in (`enabled = false` by default) TCP listeners in `crates/haldir-decoy` that play internal **Redis (`:6379`)**, **MySQL (`:3306`)**, **PostgreSQL wire v3 (`:5432`)** and **Elasticsearch (`:9200`)** services. They have global and per-IP connection caps and idle timeouts, are fuzzed by 4 dedicated `cargo-fuzz` targets, and report to `haldir_decoy_service_events_total{service}` and `KillChainLayer::DecoyService`.
+
+**Any change under `[decoy_services]` needs a restart** (`sudo systemctl restart haldir`). A reload only passes the new policy (allowlist, `trusted_proxies`) and canaries to running decoys; connection limits and the idle timeout are read once at startup. The [configuration reference](../configuration/#decoy_services) has the same keys.
 
 ```toml title="haldir.toml (opt-in Network Decoy Services)"
 [decoy_services]
@@ -251,7 +246,7 @@ A patient visitor who knows the source can still tell: the changelog lists the k
 [http]
 inject_web_canaries = true
 inject_json_canaries = false               # opt-in: inject a small bait object into inline JSON object responses (<= 256 KiB)
-# bait_path_prefix = "/cdn/v2/meta"        # optional override; crawlers are kept out of all of it; omit to derive per-node from 6 neutral prefixes
+# bait_path_prefix = "/cdn/v2/meta"        # optional override; crawlers are kept out of all of it; omit to derive per node (one of 6 folders plus a hash)
 
 [ssh]
 # accepted_credentials = ["root:toor", "deploy:deploy2026"]  # optional override; default pins 2 deterministic node creds
@@ -300,7 +295,7 @@ On Linux 5.13 and later, `haldir run` applies a **Landlock `ABI::V5`** filesyste
 
 - **Lock-free reads (`ArcSwap`):** hot-path checks load `ArcSwap<BanSnapshot>` (`BanTable`) and `ArcSwap<HttpConfigSnapshot>` with no lock contention. `BanTable::apply_batch` publishes startup rehydration in `O(N)` with a single pointer swap (about 126 µs for 2,000 bans).
 - **Acyclic lock order:** all state changes follow **`actors -> BanTable::write_mu`** (never reversed), no `std::sync::MutexGuard` is ever held across `.await`, and every mutex recovers safely from poisoning.
-- **Formal and harness gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 21 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` deterministic simulation, a reproducible 15-domain Proxmox KVM E2E suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full matrix.
+- **Formal and harness gates:** TLA+ (`everystate`: `HaldirSafety.tla`, `HaldirRouter.tla`, `HaldirSafetyTrace.tla`), 22 `#[kani::proof]` CBMC harnesses, `loom` deterministic concurrency proofs, Zero-Mock `haldir-sim` deterministic simulation, a reproducible 15-domain Proxmox KVM E2E suite (`scripts/e2e-proxmox.sh`), and mechanically enforced invariants (`./scripts/check-agent-invariants.sh`, `./scripts/init.sh`, `AGENTS.md`, `ARCHITECTURE.md`, `feature_list.json`). See [Benchmarks & Proofs](../benchmarks/) for the full matrix.
 
 <span id="scientific-references" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

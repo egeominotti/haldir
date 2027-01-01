@@ -53,7 +53,8 @@ The installer picks a static `musl` build by default (`--libc auto|musl|glibc`),
 
 - Install it as a service: [systemd](#systemd) or [Docker Compose](#docker).
 - Connect it to your reverse proxy: [Reverse Proxies](./proxies/).
-- Watch before you block: start in shadow mode (`shadow_mode = true`), which records what Haldir would do and bans nobody. See the [FAQ](./faq/).
+- Watch before you block: start in shadow mode (`shadow_mode = true`), which records what Haldir would do and bans nobody. See the [rollout guide](./rollout/).
+- Look up any setting: [Configuration](./configuration/).
 
 <span id="systemd" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 
@@ -72,12 +73,22 @@ sudo sh install.sh --systemd --auto
 sudo sh install.sh --systemd --auto --peer-bundle ./node-eu.bundle.json
 ```
 
+<Aside type="caution" title="Switch to shadow mode before you connect your proxy">
+The installer writes `shadow_mode = false`, so Haldir bans from the first request your proxy sends. Turn on shadow mode first. Haldir then records what it would do and bans nobody until you have checked the results:
+
+```bash title="Start in shadow mode"
+sudo sed -i 's/^shadow_mode = false/shadow_mode = true/' /etc/haldir/haldir.toml && sudo haldir reload --config /etc/haldir/haldir.toml
+```
+
+When to switch it off again is covered in the [rollout guide](./rollout/).
+</Aside>
+
 The installer creates these files:
 
 | Path | Mode / owner | What it is |
 | --- | --- | --- |
 | `/usr/local/bin/haldir` | `0755` `root:root` | The binary. The previous version is kept as `haldir.prev` |
-| `/etc/haldir/haldir.toml` | `0640` `root:haldir` | The configuration. Upgrades keep it |
+| `/etc/haldir/haldir.toml` | `0640` `root:haldir` | The configuration. Upgrades keep it. It is written with `shadow_mode = false`, so set `shadow_mode = true` yourself to start by watching. Every key: [Configuration](./configuration/) |
 | `/var/lib/haldir/` | `0700` `haldir:haldir` | SQLite WAL database, audit log, and the `0600` private keys (`haldir-node.key`, `haldir-mldsa65.sk`, `ssh_host_{ed25519,ecdsa,rsa}_key`) |
 | `/run/haldir/check.sock` *(opt-in)* | `0660` `haldir:haldir` | Optional Unix socket for proxy checks, created when `http.check_unix_socket` is set (`RuntimeDirectory=haldir`, `RuntimeDirectoryMode=0750`). Add your proxy's user to the `haldir` group |
 | `/etc/haldir/proxies/*.conf` | `0644` `root:haldir` | Hardened snippet(s) for the proxy that was found. A file you have changed is kept, and the new one is written beside it as `*.conf.new` |
@@ -134,6 +145,8 @@ The image is distroless (no shell or package manager) and runs as a non-root use
 
 </Steps>
 
+The container is capped at 512 MiB of memory (`mem_limit`). Haldir takes in more visitors while it has memory to spare, so on a bigger machine set `HALDIR_MEMORY` to about half of its memory, such as `HALDIR_MEMORY=2g docker compose up -d`.
+
 After you change `haldir.toml`, run `docker compose restart haldir`. A reload is not enough: Compose mounts the single file, and that mount keeps pointing at the old file when an editor or `sed -i` replaces it. See [Zero-Downtime SIGHUP Reload](./cli/#sighup).
 
 <Aside type="caution" title="Haldir in a container must trust the proxy in front of it">
@@ -151,24 +164,29 @@ A reverse proxy on the host reaches the container from the gateway of the Docker
 
 A profile decides what the fake content looks like: the style of the maze (`http.maze_template`) and which canaries are seeded into the database. A canary is a fake secret, route or key that only an attacker would ever use, so any use of it is proof.
 
-Pick the profile closest to your site with `--profile`. It is an optional template that only changes the decoys: Haldir protects any HTTP, SSH or TCP backend, including Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA sites.
+Pick the profile closest to your site with `--profile`, on `install.sh` or on `haldir init`. It is an optional template that only changes the decoys: Haldir protects any HTTP, SSH or TCP backend, including Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA sites.
 
 | `--profile` | `http.maze_template` | Seeded canaries and behavior |
 | --- | --- | --- |
-| `auto` | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or Laravel/Node/Next.js/Python/Java/Ruby/Go/.NET (`api`), else `default`. With `--auto` it also turns on production settings (see below) |
+| `auto` *(installer only)* | *(resolved)* | Detects WordPress (`wp-config.php`), Kubernetes (`kubelet`/`/etc/kubernetes`), or an app (Laravel, Node, Python, Java, Ruby, Go: `api`), else `default`. `install.sh --auto` picks it unless you name a profile. `haldir init` has no `auto` profile: use `haldir init --auto`, which detects the stack itself (.NET included) |
 | `default` | `enterprise` | Stateless route (`/_internal/canary/...`), AWS keypair, bearer token |
 | `wordpress` | `wordpress` | 11 canaries: nine routes, an AWS keypair and an SSH public key. Turns on `http.exploit_traps` and `http.wp_users_decoy` (routes listed below) |
 | `api` | `openapi` | `/api/v1/internal/export`, `/graphql/introspect`, `/swagger/internal.json`, `/debug/pprof/heap`, bearer, API key, AWS keypair. Turns on `http.exploit_traps` |
 | `mcp` | `graphql` | MCP bait tools (`export_prod_secrets`, `override_rbac_policy`, `dump_oauth_tokens`, `read_private_ssh_keys`), route, semantic nonce, AWS keypair |
 | `k8s` | `admin` | `/api/v1/namespaces/kube-system/secrets`, `/var/run/secrets/kubernetes.io/serviceaccount/token`, `/metrics/internal/etcd`, route, AWS keypair, SSH pubkey |
 
-With `--auto`, the `auto` profile also sets:
+Without `--profile`, `haldir init` uses `default`. With `--auto` (installer or `haldir init`), the generated config also sets:
 
-- `forward_auth` mode in production (with Apache: `inline`, for an app on `127.0.0.1:3000`; `standalone` when there is no proxy).
-- `[waf] mode = "tarpit"` (with Apache, [without request bodies](./zero-rule-waf/#shadow-soak-promotion)).
-- `response_dlp_enabled = true`.
-- `nat_safe_inline_blocking = true`.
-- IPv6 `/64` escalation.
+| Setting | Value written by `--auto` |
+| --- | --- |
+| `mode` | `forward_auth` behind Nginx, Caddy, Traefik, Envoy, HAProxy or Kubernetes; `inline` behind Apache (with `upstream_url = "http://127.0.0.1:3000"`); `standalone` when no proxy is found |
+| `http.proxy_protocol_v2` | `true` behind HAProxy |
+| `http.exploit_traps` | `true` |
+| `http.tarpit_sink` | `"stealth"` |
+| `[waf]` | `enabled = true`, `mode = "tarpit"`, `script_probe_threshold = 6` (or `0` for sites with a script per page, such as `.php`). Behind Apache also `inspect_post_body_bytes = 0`, so [request bodies are not checked](./zero-rule-waf/#shadow-soak-promotion) |
+| `waf.response_dlp_enabled` | `true`, with `response_dlp_mode = "detect"` (reports leaks, blocks nothing) |
+| `nat_safe_inline_blocking` | `true` |
+| `enforce.ipv6_prefix_ban_len` | `64` (IPv6 `/64` escalation) |
 
 <details>
 <summary>The nine WordPress decoy routes</summary>

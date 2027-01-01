@@ -58,6 +58,9 @@ jobs:
           test -f docs-site/dist/docs/benchmarks/index.html
           test -f docs-site/dist/assets/haldir-demo.gif
           test -f docs-site/dist/docs/faq/index.html
+          test -f docs-site/dist/docs/rollout/index.html
+          test -f docs-site/dist/docs/configuration/index.html
+          test -f docs-site/dist/docs/troubleshooting/index.html
           test -f docs-site/dist/llms.txt
           test -f docs-site/dist/llms-full.txt
           test -f docs-site/dist/docs/index.html.md

@@ -1,0 +1,220 @@
+---
+title: Troubleshooting
+description: 'Fix common Haldir problems: install and systemd, proxy integration, nobody gets trapped, a real user got banned, TLS certificates, Landlock and XDP, the peer mesh, performance, and reloads that did not apply. Each entry names the message you see, its cause and the fix.'
+head:
+  - tag: title
+    content: 'Haldir troubleshooting: doctor checks, log messages and fixes'
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+This page is for operators when something does not work as expected. Each entry starts from what you see (a `haldir doctor` line, a log message, an alert or a symptom), then gives the cause and the fix. Messages are quoted as Haldir prints them, so you can search this page for the text on your screen.
+
+Start with the three commands below: together they answer most questions.
+
+## First steps
+
+<Steps>
+
+1. **Run the doctor.** It checks the setup and the running daemon, and changes nothing.
+
+   ```bash title="Check everything"
+   sudo haldir doctor --config /etc/haldir/haldir.toml
+   ```
+
+   The first line says `HEALTHY` or `ISSUES DETECTED`. Each line after it is one check, marked `[OK]`, `[WARN]` or `[FAIL]`. Only `[FAIL]` makes the result `ISSUES DETECTED`.
+
+2. **Ask the daemon.** `haldir status` says whether it runs (`UP` or `OFFLINE`), its version, its mode and whether it blocks (`shadow=true` or `shadow=false`).
+
+   ```bash title="One-shot status"
+   sudo haldir status --config /etc/haldir/haldir.toml
+   ```
+
+3. **Read the log.** Haldir writes one JSON line per message.
+
+   ```bash title="Warnings and errors of the last hour"
+   sudo journalctl -u haldir --since "1 hour ago" | grep -E 'WARN|ERROR'
+   ```
+
+</Steps>
+
+Run the commands with `sudo`: `/etc/haldir/haldir.toml` is readable only by root and the `haldir` group, and the data directory only by `haldir`. Without that access a command cannot read the configuration or open the database. With no configuration at all, it reports `no haldir.toml found: looked for ./haldir.toml and /etc/haldir/haldir.toml (pass --config <path>)`.
+
+### What the doctor checks
+
+| Check | What it looks at |
+| --- | --- |
+| `binary` | The version and path of the `haldir` you ran |
+| `config` | Whether `haldir.toml` parses, and a summary: `mode`, `shadow`, `waf`, `dlp`, `sink`, `xdp_ifaces`, `peers` and more |
+| `classifier`, `waf` | Settings that parse but do not do what they seem to |
+| `tls` | The site certificate and key: do they match, and until when are they valid |
+| `peer_tls`, `peer_cert`, `peer_push`, `peer_bind` | Mesh certificates, their expiry, which peers get bans, and an exposed peer listener |
+| `db_path`, `files`, `svc_perms` | The database path, modes of keys and database, and whether the `haldir` user can read the config and TLS files |
+| `sentinel` | The Sentinel socket, its permissions, its secret and a live heartbeat |
+| `tetragon`, `tetragon_source`, `tetragon_policy` | Kernel support, the Tetragon log source, and outdated generated policies |
+| `firewall` | Whether the `nftables` table or the `pf` rule that blocks banned addresses is in place |
+| `daemon` | Whether the daemon answers on `/healthz`, with `landlock=`, `dead_letters=` and `xdp_drops=` |
+| `shadow` | Bans that still apply although shadow mode is on |
+| `kernel` | `/sys/fs/bpf`, Landlock support, and whether the kernel can run XDP |
+
+## Install
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `--systemd requires root privileges (re-run with sudo)` | The service install writes to `/etc` and `/usr/local/bin` | Run `sudo sh install.sh --systemd --auto` |
+| `haldir.service is masked; run 'systemctl unmask haldir.service' and install again` | The unit was masked on purpose earlier | Run `sudo systemctl unmask haldir.service`, then the installer again |
+| `refusing to overwrite existing key '...' while initializing missing /etc/haldir/haldir.toml; restore /etc/haldir/haldir.toml or re-run with --force` | The config is gone but the keys of an earlier install are still in `/var/lib/haldir` | Put the old config back to keep the keys. Use `--force` only if you want new keys |
+| `SHA-256 mismatch for '...'` | The download is damaged or not the published file | Download again. For air-gapped installs, copy the archive and `SHA256SUMS` from the same release |
+| `prebuilt GitHub Releases target Linux only (no macOS binary is published); ...` | Releases ship Linux binaries only | Build from source: `sh scripts/install.sh --from-source` |
+| `Error: haldir.service did not stay active; see journalctl -u haldir` | The service started and stopped again | `sudo journalctl -u haldir -n 50` names the reason. Then run `sudo haldir doctor` |
+| `Error: haldir.service did not answer at ... after 5 attempts; see journalctl -u haldir` | The service runs but its admin listener does not answer | Check `http.admin_listen_addr` and the log |
+| `Preserving existing /etc/haldir/haldir.toml` | A new install never overwrites your config | Expected. `--auto` does not detect your stack again; edit the file, or move it away to start over |
+| `Kept ..., which differs from the snippet of this version; the snippet is in ....new` | You changed the proxy snippet in `/etc/haldir/proxies/` | Compare the two files and merge the new lines you want |
+| `Proxy` step says `none detected (run: install.sh --print-proxy nginx\|caddy\|apache\|traefik\|envoy\|haproxy\|k8s)` | The installer found no supported proxy and wrote no snippet | Print the config for your proxy with `sh install.sh --print-proxy <name>`. If `haldir.toml` says `mode = "standalone"`, set the mode that the [Reverse Proxies](../proxies/) page gives for your proxy, and restart |
+| Doctor: `config` `[FAIL]` `invalid ...` | The TOML does not parse or a value is out of range. Unknown keys are refused too | The message names the key. `haldir validate-config --config <path>` checks a file without opening any port |
+| Doctor: `svc_perms` `[FAIL]` ``... is NOT readable by service user `haldir` ...`` | The `haldir` user cannot read the config or a TLS file, so a reload or the next start fails with `EACCES` | Apply the `fix:` the message prints (`chown root:haldir <file> && chmod 0640 <file>`) |
+| Doctor: `files` `[WARN]` `... has mode ... (recommend 0600)` or `... is a symlink` | A key or the database is readable by others, or is a link | `chmod 0600` the file and replace links with the real file |
+| Doctor: `db_path` `[WARN]` `storage.sqlite_path (...) is relative` | A relative path can point the daemon and the commands at different databases | Set an absolute `storage.sqlite_path`, such as `/var/lib/haldir/haldir.db` |
+| Startup error `enforce.webhook_url is set but webhook secret is missing` | A webhook sink needs its signing secret | Set the variable named by `enforce.webhook_secret_env`, or its `_FILE` variant, in the unit (`systemctl edit haldir`) |
+
+## Proxy integration
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Log: `a check came from a proxy that is not in trusted_proxies: its headers are ignored, no visitor URI is checked and all its visitors share one address. Add the address to trusted_proxies` | The proxy runs on another machine, in a container or in Kubernetes, and its address is not trusted | Add the proxy's address to `trusted_proxies` (above the first `[section]`) and reload. In Docker Compose the proxy comes from the network gateway ([details](../#docker)) |
+| Log: `a check from a proxy of trusted_proxies has no valid address of the visitor and got 400. Let the proxy set X-Haldir-Client-IP, X-Real-IP or X-Forwarded-For` | A trusted proxy forwards checks but sends no visitor address | Let the proxy set one of the three headers, as the shipped configs do |
+| Log: `a proxy in trusted_proxies sent headers that name different visitors. ...`, or `haldir_client_ip_headers_differ_total` grows | The proxy sets one address header and passes the visitor's own copy of another one. The visitor can then choose the address that is banned or allowed | Let the proxy overwrite or remove all of `X-Haldir-Client-IP`, `X-Forwarded-For` and `X-Real-IP`, or set `http.client_ip_header` to the one it writes ([details](../proxies/#nat-proxy-v2)) |
+| Log: `a ban was set for an address of trusted_proxies, which stands for many visitors: it can hit them all. ...` | A proxy in front does not see or does not pass on the visitor's address, so a ban hits the proxy itself | Fix the address headers or PROXY protocol v2 between the proxies. Lift the ban with `haldir unban <address>` |
+| `haldir_check_decisions_total` does not grow while you browse | The proxy does not ask Haldir | Check that the Haldir lines are in the `location`, site or route that serves your pages, and that the proxy was reloaded |
+| Every visitor gets `500` while Haldir is stopped | Traefik's `forwardAuth` cannot fail open | Run Haldir inline behind Traefik's health-checked `failover` service ([Traefik](../proxies/#traefik)) |
+| Trapped visitors get a plain `403`, not the maze | Envoy's `ext_authz` cannot send them to another listener | Expected with Envoy. Other proxies send tarpit answers to the maze listener (`127.0.0.1:8080`) |
+| Alert `HaldirInlineFailOpenSpike`, or logs `forward_auth check failed open` / `inline decision failed open` | Haldir could not decide a request and let it through (`haldir_inline_fail_open_total`) | The `reason` field says why. `haldir top` shows `NOT CHECKED` when this is frequent |
+| Nginx: a large upload fails with `500` | Nginx applies its body-size limit to the check request too | Keep `client_max_body_size 0;` in the check location, as in the shipped config |
+| Redirects lead to `127.0.0.1:3000`, or a login fails with an `Origin` error (`inline`) | The app gets the upstream address as `Host` | Set `http.preserve_host = true` ([details](../proxies/#inline-host)) |
+
+## Nobody gets trapped
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `haldir top` says `WATCHING ONLY`; rows say `only watched` | Shadow mode is on: Haldir records and stops nobody new | When you are ready, set `shadow_mode = false` and reload ([rollout](../rollout/)) |
+| A test from your own machine is never trapped | Your address is in `allowlist_cidrs`. Allowlisted visitors get no bait and are never tarpitted | Test from another address. `haldir check --ip <address> --uri /` answers `decision: allowlisted` for allowlisted ones |
+| AI agents never fall for the hidden bait | `haldir init` writes `http.inject_web_canaries = false` | Set it to `true` and reload. In `forward_auth`, also add page bait with `haldir emit-bait` ([Hidden bait](../detection/#discovery-bait)) |
+| Requests with an attack in the URL are not caught | The proxy is not in `trusted_proxies`, so Haldir does not check the visitor's URI | See the first entry under [Proxy integration](#proxy-integration) |
+| `haldir check` matches, but the live site lets it through | A running Haldir learns a new `aws-key`, `mcp-tool` or `ssh-pubkey` canary only on reload | Run `haldir reload`. Other canary kinds work at once |
+| The WAF reports but never traps | `[waf] mode = "detect"`, or shadow mode forces `detect` | Promote to `mode = "tarpit"` after the soak ([Zero-Rule WAF](../zero-rule-waf/#shadow-soak-promotion)) |
+| The WAF sees no POST bodies behind Apache | `haldir init --auto` writes `inspect_post_body_bytes = 0` for Apache, so editors are not contained | Set `inspect_post_body_bytes = 8192` and soak in `detect` first |
+| Login brute force is never counted | The proxy does not send `X-Forwarded-Method` or `X-Original-Method`, so every check looks like a `GET` | Use the shipped proxy configs, which send both |
+| Googlebot and other good crawlers never reach a trap | Expected: they obey the `Disallow:` lines in `/robots.txt` | Nothing to fix |
+
+Test a request offline, without sending it anywhere:
+
+```bash title="What would Haldir do with this request?"
+sudo haldir check --config /etc/haldir/haldir.toml --uri "/%252e%252e/.env"
+sudo haldir check --config /etc/haldir/haldir.toml --uri "/render?q={{7*7}}"
+```
+
+In shadow mode the WAF part of `haldir check` answers `allow`, as the daemon would.
+
+## A real user got banned
+
+First find out why, then lift the ban.
+
+```bash title="Find the ban and the reason, then lift it"
+sudo haldir bans list --config /etc/haldir/haldir.toml
+sudo haldir report --actor 203.0.113.42 --config /etc/haldir/haldir.toml
+sudo haldir unban 203.0.113.42 --config /etc/haldir/haldir.toml          # add --cluster for every node
+```
+
+In `haldir top`, `Enter` on the row opens the story: what was touched, how strong the evidence is, and the request that led to the ban. `u` lifts the ban after a question.
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Many visitors are blocked at once | A proxy in front is missing from `trusted_proxies`, so all visitors look like one address | Fix `trusted_proxies` ([Proxy integration](#proxy-integration)). To let everybody in now, see the [FAQ](../faq/#let-everybody-in) |
+| A whole office or mobile network is blocked | Bans are keyed by address. In `standalone` mode they always are | In `inline` and `forward_auth`, set `nat_safe_inline_blocking = true`: a ban then hits one session, not the address ([details](../detection/#rules-that-apply-to-every-decision)) |
+| A shared address was banned after several sessions tripped | `classifier.nat_escalation_sessions` (default 3) distinct tripped sessions from one address escalate to a ban of the address | Expected for rotating attackers. If the address is yours, allowlist it |
+| Editors are contained when they save a post | Their content (an embedded video, a script) looks like an attack to the WAF | Put their pages into `waf.exclude_paths`, or soak in `detect` with the soak report ([Zero-Rule WAF](../zero-rule-waf/)) |
+| A crawler is contained after asking for old `.php` or `.aspx` addresses | `script_probe_threshold` (6 in 2 minutes) treats that as a probe | Set `script_probe_threshold = 0`, or exclude those paths |
+| An office hits the sign-in limit | `login_attempt_limit` (150 sign-in `POST`s per client in 24 hours) | Raise it, or allowlist the office network |
+| Your monitor or scanner is banned | It touched traps or went over a limit | Put it in `allowlist_cidrs` |
+| An assistant that ignores `/robots.txt` ended in a trap | Only visitors that ignore the `Disallow:` rules reach the traps | Allowlist it if you trust it |
+| `haldir unban` fails and lists `still_covered_by` | A wider network ban (a `/64`, a CIDR) still covers the address | Lift the network named there |
+| `haldir unban` fails and lists `not_lifted` | A firewall or service did not confirm within a few seconds | The daemon keeps trying. Check that driver; `haldir bans dead-letters` lists bans that could not be delivered |
+| `haldir unban` fails with `database is locked` | The disk is full or read-only, and the daemon holds the database | Free disk space; the daemon checks every 10 s and then works as usual |
+| Bans go on after `shadow_mode = true` | Shadow mode stops new bans only. Doctor says so in the `shadow` check | Lift them with `haldir unban`, or allowlist everybody for a moment ([FAQ](../faq/#let-everybody-in)) |
+
+## TLS and certificates
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Doctor: `tls` `[FAIL]` `the daemon cannot start with these files, and refuses a reload: ...` | The certificate and key do not match, or a file is unreadable or broken | Fix the files named in the message. A running daemon keeps its old certificate, but would not start again |
+| Doctor: `tls` `[FAIL]` `the certificate has EXPIRED, browsers refuse the site` | The certificate ran out | Renew it, copy it to `/etc/haldir/tls/` and run `systemctl reload haldir` |
+| Doctor: `tls` `[WARN]` `the certificate expires in N day(s): was it renewed?`, or alert `HaldirTlsCertificateExpires` | Less than 10 days left, so the renewal did not reach Haldir | Check the certbot deploy hook that copies the files and reloads Haldir ([Renewing the certificate](../proxies/#renewing-the-certificate)) |
+| The `haldir` user cannot read `/etc/letsencrypt` | The service runs without root | Let the certbot deploy hook copy the files to `/etc/haldir/tls` with mode `0640` and group `haldir` |
+| `systemctl reload haldir` never fails, even with bad files | The unit was installed before v0.3.14 | Run the new installer with `--systemd` once |
+| Turning TLS on or off has no effect | `http.tls_cert_path` on or off needs a restart. New files for a running listener only need a reload | `sudo systemctl restart haldir` |
+
+## Landlock, XDP and the kernel
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `haldir status` shows `landlock: inactive`, or alert `HaldirLandlockDisabled` | The kernel is older than 5.13, or Landlock is not an active security module. The log says `linux kernel does not support landlock filesystem sandboxing` | Doctor's `kernel` line says `Landlock unavailable on this kernel` when `/sys/kernel/security/lsm` does not list `landlock`. Use a kernel with Landlock enabled; Haldir runs without it (fail open) |
+| Log: `skipping linux landlock sandbox because external firewall command execution is enabled` | With `enforce.firewall_backend` set to `nftables` or `pf`, Haldir runs without Landlock on purpose | Expected. `haldir_landlock_skipped_for_firewall` is `1`, and `HaldirLandlockDisabled` stays quiet |
+| Log: `linux landlock filesystem sandbox failed; continuing fail-open` | Landlock refused the rules | The `error` field says why. Haldir keeps running unconfined |
+| Log: `sidecar Unix socket directory does not exist yet: Landlock cannot grant access to a not-yet-created runtime directory; restart Haldir after the sidecar starts` | Haldir started before Sentinel created its socket directory | Start `haldir-sentinel` first, then restart Haldir |
+| Log: `Tetragon log directory does not exist yet: ...` | Haldir started before Tetragon | Start Haldir after Tetragon (`systemctl edit haldir`, with `[Unit]` and `After=tetragon.service`) |
+| Doctor `kernel`: `XDP is made for Linux 5.10 and later, older kernels refuse it`; the daemon does not start and logs ``kernel rejected XDP program `haldir_xdp`, which is made for Linux 5.10 and later: ...`` | `enforce.ebpf_enabled = true` on a kernel older than 5.10. A failed XDP load stops the start | Set `ebpf_enabled = false`, or upgrade the kernel |
+| Doctor `kernel`: `/sys/fs/bpf not mounted; XDP map pinning unavailable` | The BPF file system is not mounted | Mount `/sys/fs/bpf` (most distributions do at boot) |
+| Startup error ``failed to attach XDP on `...` (Driver: ...; Skb: ...)`` | Neither driver mode nor the generic mode took the program on that interface | Check the names in `enforce.ebpf_interfaces` |
+| Startup error ``enforce.ebpf_enabled = true requires Linux with `--features ebpf` `` | A build from source without XDP support | Use a release binary, or build with `--features ebpf` |
+| Doctor `firewall`: `nftables: ... does not give haldir CAP_NET_ADMIN, so it will not start` | The unit lacks the drop-in for the `nftables` backend | Run the installer with `--systemd` again: it adds `haldir.service.d/40-nftables.conf` |
+| Doctor `firewall`: ``nftables: cannot see the table `inet haldir`, which haldir creates when it starts ...`` | The table is missing, or the doctor was not run as root | Run `sudo haldir doctor`. A table that you made yourself: `nft delete table inet haldir`, then restart Haldir |
+| Doctor or log: `pf may not block banned addresses` | `pf` is off, or `pf.conf` lacks `table <haldir_blocked> persist` and `block drop in quick from <haldir_blocked>` | Add both lines to the main rules, not inside an anchor ([OS firewall](../waf-sinks/#os-firewall-nftables-or-pf)) |
+| Doctor `firewall`: `dry run: commands are logged and nothing is blocked by the OS firewall` | `enforce.firewall_dry_run = true` | Expected while you test. Set it to `false` and restart to drop for real |
+| Doctor `tetragon_policy`: `... was generated by an older Haldir; ...` | An old anti-RCE policy can kill `php-fpm` or `npm` services while they start | Generate it again with `haldir tetragon emit-rce-policy` and restart Tetragon |
+
+## Peer mesh
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| A new node does not join after `haldir peer apply` | Joining the mesh needs a restart, not a reload | `sudo systemctl daemon-reload && sudo systemctl restart haldir` |
+| `haldir peer status` shows `[DOWN] <url>  error=...` | The peer is stopped, unreachable, or refuses this node's certificate | Check the error, the firewall on port 9092, and that this node's address is in the peer's `http.peer_allowed_cidrs` |
+| `haldir peer status` fails although all peers are up | A certificate expires in less than 7 days | Issue a new one with `haldir peer issue-cert` |
+| Doctor `peer_cert`: `... expires soon in Nd` (under 30 days) or `... EXPIRED` | Mesh certificates run out (3650 days by default) | Issue new certificates with `haldir peer issue-cert` and reload |
+| Doctor `peer_tls` `[FAIL]` `... unreadable/invalid (...)` | A mesh certificate, key or ML-DSA-65 key file is missing or broken | Fix the file named in the message, or apply the bundle again |
+| Doctor `peer_push`: `bans are accepted from ... (http.peer_allowed_cidrs) but never sent there (enforce.peer_urls); ...` | That node can send bans here but gets none back, except from its periodic pull | Add its URL to `enforce.peer_urls`, or ignore it if the address is this node or another address of a listed peer |
+| Doctor `peer_bind`: `http.peer_listen_addr (...) is exposed without mandatory mTLS; ...` | The peer listener is public and does not require client certificates | Set `http.peer_tls_client_ca_path` and `http.peer_allowed_cidrs`, or bind a private address |
+| A node in shadow mode ignores bans from its peers | Expected: it counts them as `haldir_peer_sync_received_total{status="shadow"}` and applies none | Set `shadow_mode = false` on that node when it is ready |
+| Log: `ignored a peer ban dated in the future` | The clocks of two nodes differ. Signed peer messages also carry a timestamp that must be within ±300 s | Run NTP on every node |
+| A peer ban does not reach an allowlisted address | Each node's own `allowlist_cidrs` wins over bans from peers | Expected |
+
+## Performance
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| Visitors get `503` in `inline` mode; `haldir_inline_shed_total` grows | One client address holds at most a quarter of `http.inline_proxy_permits`. Behind an unlisted proxy, all visitors are one client | Add every proxy in front to `trusted_proxies` so visitors are counted apart ([details](../proxies/#declare-every-proxy-in-front-of-an-inline-haldir)) |
+| Fewer inline requests at a time than `http.inline_proxy_permits` | Haldir lowers the number when memory is short; both numbers are logged at startup | Give the service more memory. Units from before v0.3.12 have `MemoryMax=512M`: run the installer with `--systemd` again |
+| Alert `HaldirTarpitBulkheadShedding` (`haldir_tarpit_shed_total`) | More visitors are in the maze than `http.tarpit_permits` allows | Expected under a large attack: the extra visitors are turned away instead of held. Raise `http.tarpit_permits` if you have the memory (needs a restart) |
+| Alert `HaldirPersistBackpressure` (`haldir_persist_dropped_total`, `haldir_persist_waiting`) | Trips cannot be saved: the disk is full or the database is locked. Bans still apply in memory | Free disk space. `haldir top` shows `NOT SAVED`: those bans end with the next restart |
+| Log: `haldir has not answered its own requests for half a minute` | The daemon is overloaded or stuck | After a minute it logs `haldir has not answered its own requests for a minute; ending the process so that it is started again` and systemd restarts it |
+| Log: `log lines were left out because the log was not read or written fast enough` | The log consumer is slower than Haldir | Nothing is blocked by it. Check `journald` or your log shipper; `haldir_log_lines_left_out_total` counts the lines |
+| Slow checks on a busy host | Checks over loopback TCP | Use the Unix socket (`http.check_unix_socket`) with a TCP fallback ([Faster checks](../proxies/#unix-socket)) |
+| Pages start later, or CSS and JavaScript are no longer compressed (`inline`) | `waf.response_dlp_enabled = true` inspects responses before they leave | Compress in the proxy in front. See [Side effects of `response_dlp_enabled`](../zero-rule-waf/#side-effects-of-response_dlp_enabled) |
+
+For measured numbers and how to reproduce them, see [Benchmarks & Proofs](../benchmarks/).
+
+## A reload did not apply
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `haldir reload` prints ``the daemon refused `...` and keeps its old configuration; its log has the reason: journalctl -u haldir`` | Invalid TOML, a broken TLS file or a missing secret. Nothing changed | Read the log (`SIGHUP reload rejected; continuing with active config`), fix the file, reload again. Alert `HaldirConfigReloadFailed` fires on each refusal |
+| `N changed setting(s) take effect after a restart only: systemctl restart haldir (journalctl -u haldir names them)` | Some keys are read only at startup: `mode`, listener addresses, `[storage]`, `[enforce]`, `[observability]` and others ([the full list](../cli/#sighup)) | `sudo systemctl restart haldir`. Until then the log warns `listener/subsystem settings require restart` with `fields=[...]`, and `haldir top` says `RESTART NEEDED` |
+| ``sent SIGHUP (...), but it is unknown whether the daemon applied `...` `` | `haldir reload` reads the result from `/metrics`, which did not answer within 15 seconds | Check the log. With `observability.metrics_enabled = false` the result is always unknown |
+| ``could not locate a running Haldir daemon; pass `--pid <PID>` explicitly`` | No `haldir.service` and no `haldir run` process was found | Start the daemon, or pass `--pid` |
+| Docker: the change is ignored after `sed -i` or an editor saved the file | The single-file mount still points at the old file. The reload counts `configuration file` among the settings that need a restart | `docker compose restart haldir` |
+| `haldir status` shows `warning: this command is v...; after an update the daemon runs the old version until systemctl restart haldir` | The binary was updated, the running daemon was not | `sudo systemctl restart haldir`, or `sudo haldir update --restart-systemd` next time |
+| A revoked canary still bans its users | A running daemon forgets a revoked canary only on reload | Run `haldir reload` after `haldir canary revoke` |
+| `haldir top` shows the old mode after editing the file | `haldir top` asks the daemon (`haldir_shadow_mode`), not the file | Reload, then check again |
+
+<Aside type="tip" title="Still stuck?">
+Run `sudo haldir doctor --json` and `sudo haldir status --json` and keep the output with the log lines around the problem. The [FAQ](../faq/) and [CLI reference](../cli/) cover the commands in more detail.
+</Aside>

@@ -87,33 +87,36 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: 'Start',
+          label: 'Get started',
           items: [
-            { label: 'Quickstart & Install', slug: 'docs' },
-            { label: 'Detection & Mazes', slug: 'docs/detection' },
+            { label: 'Quickstart & install', slug: 'docs' },
+            { label: 'How detection works', slug: 'docs/detection' },
+            { label: 'Shadow mode to blocking', slug: 'docs/rollout' },
             { label: 'FAQ', slug: 'docs/faq' },
           ],
         },
         {
-          label: 'Security & Architecture',
+          label: 'Protect',
           items: [
             { label: 'Zero-Rule WAF', slug: 'docs/zero-rule-waf' },
             { label: 'Edge AI Sentinel', slug: 'docs/sentinel' },
-            { label: 'Parallel Deception & Hardening', slug: 'docs/parallel-deception' },
+            { label: 'Decoys & hardening', slug: 'docs/parallel-deception' },
           ],
         },
         {
-          label: 'Integration',
+          label: 'Integrate',
           items: [
-            { label: 'Reverse Proxies', slug: 'docs/proxies' },
-            { label: 'WAF Bridge & Sinks', slug: 'docs/waf-sinks' },
+            { label: 'Reverse proxies', slug: 'docs/proxies' },
+            { label: 'WAF bridge & ban sinks', slug: 'docs/waf-sinks' },
           ],
         },
         {
-          label: 'Operations',
+          label: 'Operate',
           items: [
-            { label: 'CLI, TUI & SIGHUP', slug: 'docs/cli' },
-            { label: 'Benchmarks & Proofs', slug: 'docs/benchmarks' },
+            { label: 'Configuration', slug: 'docs/configuration' },
+            { label: 'CLI & live dashboard', slug: 'docs/cli' },
+            { label: 'Troubleshooting', slug: 'docs/troubleshooting' },
+            { label: 'Benchmarks & proofs', slug: 'docs/benchmarks' },
           ],
         },
       ],

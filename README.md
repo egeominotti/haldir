@@ -18,11 +18,11 @@ Classic WAFs like Cloudflare, ModSecurity and AWS WAF match regex rules written 
 
 **1. Catch.** Haldir hides an instruction in your pages: a comment or a link that people never see. Browsers don't render it and well-behaved crawlers don't follow it, so any client that acts on it has outed itself as a program reading what no person sees: typically an AI agent. Canary tokens and decoys (a fake `.git/config`, `.aws/credentials`, logs, admin APIs, MCP tools and an SSH honeypot) confirm that someone is attacking. [Detection & Mazes](https://egeominotti.github.io/haldir/docs/detection/)
 
-**2. Trap.** A confirmed attacker is sent into a maze: an endless site of fake pages that can copy the look of yours. Each page is computed from the request with a hash, so it costs you almost nothing and never calls an LLM or your backend. The agent burns its token budget and its time, and its report fills up with fake findings. Agents that give up on a maze that leads nowhere can get the optional Cognitive Goal-Sink instead: a goal that always seems almost reached. [Detection & Mazes](https://egeominotti.github.io/haldir/docs/detection/#the-maze)
+**2. Trap.** A confirmed attacker is sent into a maze: an endless site of fake pages that can copy the look of yours. Every page follows from a per-node secret, the path and the time, so nothing is stored, it costs you almost nothing, and it never calls an LLM or your backend. The agent burns its token budget and its time, and its report fills up with fake findings. Agents that give up on a maze that leads nowhere can get the optional Cognitive Goal-Sink instead: a goal that always seems almost reached. [Detection & Mazes](https://egeominotti.github.io/haldir/docs/detection/#the-maze)
 
 **3. Block.** Haldir bans by IP, by session and by IPv6 `/64`, and shares the bans across all your nodes through a peer mesh. On Linux it can drop banned traffic at wire speed with XDP. An optional [zero-rule WAF](https://egeominotti.github.io/haldir/docs/zero-rule-waf/) stops SQLi, XSS and shell injection without any regex rules to maintain. [Parallel Deception & Hardening](https://egeominotti.github.io/haldir/docs/parallel-deception/)
 
-An optional ~369 KiB [Sentinel](https://egeominotti.github.io/haldir/docs/sentinel/) sidecar adds a behavioral AI model for stealthy browser agents and rotating-UA scrapers.
+An optional ~369 KiB [Sentinel](https://egeominotti.github.io/haldir/docs/sentinel/) sidecar runs a behavioral model, trained on your own logs, to catch stealthy browser agents and rotating-UA scrapers that never touch a trap.
 
 ## What you get
 
@@ -48,11 +48,19 @@ sh install.sh && PATH="$HOME/.haldir/bin:$PATH" haldir top --demo   # without ro
 sudo sh install.sh --systemd --auto
 ```
 
-**3. Connect your proxy.** Print the snippet for yours and paste it into its config:
+**3. Start in shadow mode.** The installer writes `shadow_mode = false`, which means blocking is on. Switch it to watch-only before any traffic arrives:
+
+```bash
+sudo sed -i 's/^shadow_mode = false/shadow_mode = true/' /etc/haldir/haldir.toml && sudo haldir reload --config /etc/haldir/haldir.toml
+```
+
+**4. Connect your proxy.** Print the snippet for yours and paste it into its config:
 
 ```bash
 sh install.sh --print-proxy nginx                                # nginx|caddy|apache|traefik|envoy|haproxy|k8s
 ```
+
+Watch `haldir top` for a day or more, allowlist anything that must never be stopped, then set `shadow_mode = false`. The [rollout guide](https://egeominotti.github.io/haldir/docs/rollout/) walks through each step.
 
 One static Linux binary for x64 and ARM64. It runs on any distro, and the installer checks its SHA-256 for you.
 

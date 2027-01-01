@@ -36,6 +36,8 @@ On a match it sends the attacker into the maze (an endless graph of fake pages) 
 
 <Aside type="tip" title="Safe by default">
 `[waf]` ships with `enabled = false`, so existing deployments are unaffected until you opt in. With `shadow_mode = true`, `[waf]` automatically drops to `mode = "detect"` (observe only). Addresses in `allowlist_cidrs` are never inspected.
+
+`haldir init --auto` (and `install.sh --auto`) is the exception: the config it writes has `[waf] enabled = true` with `mode = "tarpit"`, and `response_dlp_enabled = true` with `response_dlp_mode = "detect"`. Set `mode = "detect"` there if you want to soak first.
 </Aside>
 
 <span id="tarpit-mode" style={{ display: 'block', scrollMarginTop: '5rem' }} />
@@ -60,7 +62,9 @@ Every detection is counted by kind in `haldir top` (press `t`) and correlated wi
 With Apache, `haldir init --auto` and `install.sh --auto` choose `mode = "inline"`, the only mode in which Haldir sees request bodies, and turn body inspection off (`inspect_post_body_bytes = 0`). Otherwise an editor who saves a post with an embedded video or a script would be contained. The rest of the WAF works as behind the other proxies. To inspect bodies, set `inspect_post_body_bytes = 8192` and soak first.
 </Aside>
 
-Before you turn on tarpitting in production, run `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with the flat SIEM JSON log on (`observability.audit_jsonl_path`). Then run the promotion report, which needs no dependencies:
+Before you turn on tarpitting in production, run `[waf]` for 24 hours in observe-only mode (`waf.mode = "detect"`, or global `shadow_mode = true`) with the flat SIEM JSON log on (`observability.audit_jsonl_path`). The wider rollout plan is on [Rollout](../rollout/).
+
+Then run the promotion report. It is `scripts/shadow-soak-report.sh` in the Haldir repository (it is not part of the release archives) and needs only `bash` and `python3`:
 
 ```bash title="Shadow-soak promotion report"
 # Human-readable Markdown GO / REVIEW report
@@ -143,7 +147,7 @@ We measured this with 2.25 million variants that work in SQLite, PostgreSQL or M
 
 ## Configuration reference
 
-All keys live under `[waf]` in `haldir.toml`. Unknown keys are rejected (`deny_unknown_fields`). Changes **reload atomically on `SIGHUP`** without dropping connections.
+All keys live under `[waf]` in `haldir.toml`. Unknown keys are rejected (`deny_unknown_fields`). Changes **reload atomically on `SIGHUP`** without dropping connections. The [configuration reference](../configuration/#waf) lists the keys of every other section.
 
 | Key | Type | Default | Constraints & Notes |
 | --- | --- | --- | --- |
@@ -165,7 +169,7 @@ All keys live under `[waf]` in `haldir.toml`. Unknown keys are rejected (`deny_u
 | `login_extra_paths` | `string[]` | `[]` | Sign-in paths **added** to `login_paths` (max `64` entries) |
 | `login_observe_paths` | `string[]` | `["xmlrpc"]` | Paths counted separately and only reported, never blocked, unless also listed above (max `64` entries) |
 | `exclude_paths` | `string[]` | `[]` | Canonicalized path prefixes exempt from `[waf]` (blank entries fail config validation) |
-| `response_dlp_enabled` | `bool` | `false` | Opt-in inline Response Exfiltration / DLP guard blocking 0-day LFI/RCE/secret dumps (`mode = "inline"` only) |
+| `response_dlp_enabled` | `bool` | `false` | Opt-in inline Response Exfiltration / DLP guard blocking 0-day LFI/RCE/secret dumps (`mode = "inline"` only; `haldir init --auto` writes `true` with `response_dlp_mode = "detect"`) |
 | `response_dlp_mode` | `string` | `"block"` | Action on response leak: `"block"` (`502` + ban) \| `"tarpit"` \| `"detect"` |
 | `response_dlp_max_bytes` | `usize` | `65536` | Bounded response prefix inspected (`64 KiB` default, hard cap `262144`) |
 
@@ -187,7 +191,9 @@ inspect_post_body_bytes = 8192   # hard max: 65536 (0 disables body inspection)
 rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs; clean static assets exempt)
 script_probe_threshold = 6       # 0 disables ScriptProbeGuard / inline 404 probe trap (max 32; core & logged-in /wp-admin/ exempt)
 login_attempt_limit = 150        # sign-in POSTs per client in 24 h (0 disables LoginAttemptGuard)
+# login_paths = ["login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login"]  # setting it replaces the built-in list
 login_extra_paths = []           # added to the built-in sign-in paths, e.g. ["/my-account", "xmlrpc"]
+login_observe_paths = ["xmlrpc"] # only reported, never blocked
 exclude_paths = ["/webhooks/stripe", "/api/v1/markdown-preview"]
 response_dlp_enabled = false     # opt-in inline 0-day LFI/RCE/credential leak blocker (mode = "inline")
 response_dlp_mode = "block"      # "block" | "tarpit" | "detect"
@@ -272,4 +278,4 @@ Classic WAFs rely on hundreds of regular-expression signatures (such as the OWAS
 - **3-pass bounded percent-decoding:** every inspected slice goes through up to 3 percent-decoding passes, and the detectors read each form on the way: a backend may work on any of them, and one pass too many can hide a payload. That is at most four scans. A stack `[u8; 512]` and zero-copy borrowing keep values without `%`/`+` encoding cheap.
 - **Fuzzed and panic-free:** exercised by `fuzz/fuzz_targets/fuzz_waf.rs` under workspace `#![forbid(unsafe_code)]` and `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`.
 
-To use an external WAF (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see [WAF Bridge & Sinks](../waf-sinks/).
+To use an external WAF (`Coraza`, `ModSecurity`, `Cloudflare`) alongside or instead of `[waf]`, see the [WAF bridge](../waf-sinks/#waf-bridge). If the WAF blocks something it should not, [Troubleshooting](../troubleshooting/) lists what to check.

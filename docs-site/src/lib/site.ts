@@ -14,13 +14,16 @@ export const OG_IMAGE = { path: 'og.png', width: 1200, height: 630, alt: 'Haldir
 export const DOC_ORDER = [
   'docs',
   'docs/detection',
+  'docs/rollout',
   'docs/faq',
   'docs/zero-rule-waf',
   'docs/sentinel',
   'docs/parallel-deception',
   'docs/proxies',
   'docs/waf-sinks',
+  'docs/configuration',
   'docs/cli',
+  'docs/troubleshooting',
   'docs/benchmarks',
 ];
 

@@ -44,14 +44,14 @@ A daemon that already has a database or `haldir-node.key` at that path below its
 | --- | --- | --- |
 | `haldir top` | Live screen with one row for each attacker, one frame for scripts (`--once`), or a demo without any LLM (`--demo`). See [Live screen](#top) | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` |
 | `haldir status` | One-shot summary of daemon health, version, Landlock, bans, outbox and telemetry | `--config <path>`, `--json` |
-| `haldir doctor` | Checks the whole setup before and while you run it; changes nothing | `--config <path>`, `--json` |
+| `haldir doctor` | Checks the whole setup before and while you run it; changes nothing. What its results mean: [Troubleshooting](../troubleshooting/) | `--config <path>`, `--json` |
 | `haldir report` | Per-attacker kill-chain and SOC ROI report. See [Reports](#report) | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--output` |
 
 <details>
 <summary>Details: status, doctor and report</summary>
 
 - **`haldir status`** covers daemon health and version, Landlock, active bans (`active_bans_source` is `live_daemon`, `sqlite`, or `unknown`), outbox, and XDP/H3/WS/LLM telemetry. `version` is the version of the running daemon (`haldir_build_info` in `/metrics`), or `unknown` if it is stopped or older than this field; `command_version` is that of the command. After an update they differ until the daemon is restarted.
-- **`haldir doctor`** checks: config (incl. `peers=`); non-root service user config/TLS/Sentinel-socket (`+w`) permissions (`svc_perms`); Sentinel IPC secret and live heartbeat (`sentinel`); peer X.509 certificate expiry (`peer_cert`, warns `< 30d`, fails expired); wildcard `peer_listen_addr` warning (`peer_bind`); peers listed in `peer_allowed_cidrs` but missing from `peer_urls`, so they are never sent bans (`peer_push`; says so when single IP addresses are not configured on both sides); TLS PEM readability; `0600`/symlink key and DB audit; Landlock LSM and BPF kernel check; and a live daemon probe.
+- **`haldir doctor`** checks: config (incl. `peers=`); non-root service user config/TLS/Sentinel-socket (`+w`) permissions (`svc_perms`); Sentinel IPC secret and live heartbeat (`sentinel`); peer X.509 certificate expiry (`peer_cert`, warns `< 30d`, fails expired); wildcard `peer_listen_addr` warning (`peer_bind`); peers listed in `peer_allowed_cidrs` but missing from `peer_urls`, so they are never sent bans (`peer_push`; says so when single IP addresses are not configured on both sides); TLS PEM readability; `0600`/symlink key and DB audit (`files`); what the `nftables` or `pf` firewall backend needs (`firewall`); the Tetragon setup, including outdated Haldir policies in `/etc/tetragon/tetragon.tp.d` (`tetragon`, `tetragon_policy`); Landlock LSM and BPF kernel check (`kernel`); and a live daemon probe (`daemon`).
 - **`haldir report --fleet`** merges authenticated peer audit streams for cross-server `CRITICAL` campaign correlation. Unreachable peers and skipped newer-schema records are reported on stderr and in the report source header, and the exit code stays 0.
 
 </details>
@@ -90,12 +90,12 @@ A daemon that already has a database or `haldir-node.key` at that path below its
 | `haldir run` | Starts the daemon (HTTP, SSH and enforcement) | `--config <path>`, `--quiet` |
 | `haldir validate-config` | Parses and checks `haldir.toml` without opening any port | `--config <path>` |
 | `haldir reload` | Checks `haldir.toml`, then applies it to the running daemon with `SIGHUP`, without downtime. See [Reload](#sighup) | `--config <path>`, `--pid <pid>`, `--json` |
-| `haldir update` | Updates Haldir from SHA-256-verified GitHub Releases, or rolls back | `--version latest`, `--check`, `--rollback`, `--offline-dir <dir>`, `--libc auto\|musl\|glibc`, `--restart-systemd`, `--dry-run`, `--force`, `--json` |
+| `haldir update` | Updates Haldir from SHA-256-verified GitHub Releases, or rolls back | `--version latest`, `--check`, `--rollback`, `--offline-dir <dir>`, `--libc auto\|musl\|glibc`, `--restart-systemd`, `--target-bin <path>` (default: the running binary), `--base-url <https-url>` (release mirror), `--dry-run`, `-f`/`--force`, `--json` |
 
 <details>
 <summary>Details: reload and update</summary>
 
-- **`haldir reload`** waits for the result. It fails if the daemon refuses the configuration (`journalctl -u haldir` has the reason), and if the result stays unknown for 15 seconds. The result is read from `/metrics` at `http.admin_listen_addr`, so it is always unknown with `observability.metrics_enabled = false`. `restart_required` is the number of changed settings that wait for a restart.
+- **`haldir reload`** waits for the result. It fails if the daemon refuses the configuration (`journalctl -u haldir` has the reason), and if the result stays unknown for 15 seconds. The result is read from `/metrics` at `http.admin_listen_addr`, so it is always unknown with `observability.metrics_enabled = false` or `http.enabled = false` (run from systemd's `ExecReload`, that is not an error). Without `--pid`, it signals the `MainPID` of `haldir.service`, else a running `haldir run`. `restart_required` is the number of changed settings that wait for a restart.
 - **`haldir update`** uses a flat tar guard and an atomic `.prev` rollback.
   - A missing or broken binary is installed again (`current_version` is `none` or `unknown`).
   - `latest` never replaces a newer version, such as a pre-release; name the version or use `--force` for that.
@@ -113,7 +113,7 @@ A canary is a fake secret, route or key that only an attacker would ever use. Ba
 | `haldir canary list` | Lists all canaries, active and revoked, without showing their secrets | `--config <path>`, `--json` |
 | `haldir canary revoke` | Revokes a canary by its 16-character hex ID | `--id <16-hex-id>`, `--config <path>` |
 | `haldir canary plant` | Plants decoy files on the host and a matching Cilium Tetragon policy that reports who reads them | `--config <path>`, `--dir <path>`, `--tetragon-out <path>`, `--force` |
-| `haldir emit-bait` | Prints a bait snippet for your stack or proxy, or the `robots.txt` `Disallow:` line | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails\|robots`, `--config <path>`, `--output <path>` |
+| `haldir emit-bait` | Prints a bait snippet for your stack or proxy, or the `robots.txt` `Disallow:` line | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails\|robots` (default `html`), `--config <path>`, `--output <path>` |
 | `haldir emit-wp-plugin` | Shorthand for `haldir emit-bait --format wordpress` (`haldir-canary-comment.php`) | `--config <path>`, `--output <path>` |
 
 <Aside type="caution" title="Reload after adding or revoking canaries">
@@ -138,15 +138,15 @@ haldir canary revoke --id 0123456789abcdef --config /etc/haldir/haldir.toml
 | --- | --- | --- |
 | `haldir check` | Tests a request offline against the allowlist, canonicalizer, canaries, WordPress users decoy, exploit traps, Zero-Rule WAF and inline Response DLP | `--config <path>`, `--method GET`, `--uri <uri>`, `--header "K: V"`, `--body <str>`, `--response-body <str>`, `--ip <ip>`, `--json` |
 | `haldir test-alert` | Sends a test message to the configured Slack, Discord or OCSF webhook | `--config <path>` |
-| `haldir sandbox` | Runs any backend process (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside a Landlock sandbox | `--ro <path>`, `--rw <path>`, `--exec-dir <path>`, `--strict`, `--dry-run`, `--json`, `-- <CMD> [ARGS...]` |
-| `haldir tetragon emit-rce-policy` | Generates a Cilium Tetragon policy that detects or stops remote code execution in your backend | `--mode detect\|enforce`, `--auto-detect`, `--backend-binary <path>`, `--app-dir <path>`, `--deny-egress`, `--output <path>` |
-| `haldir peer init-tls` | Creates the mesh certificate authority and the certificates for each node | `--out-dir <dir>`, `--node <name>=<ip\|dns>[,...]`, `--days 3650`, `--with-secret true\|false` (default `true`), `--force`, `--json` |
-| `haldir peer issue-cert` | Issues a certificate for a new or rotated node from an existing mesh CA | `--ca-cert <crt>`, `--ca-key <key>`, `--name <name>`, `--san <ip\|dns>`, `--out-dir <dir>`, `--days 3650`, `--force`, `--json` |
-| `haldir peer pack` | Packs one node's enrollment bundle or token | `--pki-dir <dir>`, `--node <name>`, `--listen-addr 0.0.0.0:9092`, `--peer-url <url>`, `--peer-cidr <cidr>`, `--peer-mldsa-pk <name>=<pk>`, `--output <file>` \| `--token` |
-| `haldir peer apply` | Installs an enrollment bundle on a node and joins it to the mesh | `--bundle <file>` \| `--token <tok>`, `--config /etc/haldir/haldir.toml`, `--pki-dir <dir>`, `--nft-out <file>`, `--install-systemd-dropin` |
+| `haldir sandbox` | Runs any backend process (`php-fpm`, `node`, `python`, `java`, `go`, `ruby`) inside a Landlock sandbox | `--ro <path>`, `--rw <path>`, `--exec-dir <path>` (each repeatable), `--no-default-sys` (leave out the standard system directories), `--strict` (refuse to run without Landlock), `--dry-run`, `--json`, `-- <CMD> [ARGS...]` |
+| `haldir tetragon emit-rce-policy` | Generates a Cilium Tetragon policy that detects or stops remote code execution in your backend | `--mode detect\|enforce` (default `detect`), `--auto-detect`, `--backend-binary <path>`, `--app-dir <path>` (both repeatable), `--deny-egress`, `--output <path>` |
+| `haldir peer init-tls` | Creates the mesh certificate authority and the certificates for each node | `--out-dir ./haldir-peer-pki`, `--node <name>=<ip\|dns>[,...]` (required, repeatable), `--days 3650`, `--with-secret true\|false` (default `true`), `--force`, `--json` |
+| `haldir peer issue-cert` | Issues a certificate for a new or rotated node from an existing mesh CA | `--ca-cert <crt>`, `--ca-key <key>`, `--name <name>`, `--san <ip\|dns>` (required, repeatable), `--out-dir .`, `--days 3650`, `--force`, `--json` |
+| `haldir peer pack` | Packs one node's enrollment bundle or token | `--pki-dir <dir>`, `--node <name>`, `--listen-addr 0.0.0.0:9092`, `--peer-url <url>` (required, repeatable), `--peer-cidr <cidr>`, `--peer-mldsa-pk <name>=<path>` (both repeatable), `--output <file>` \| `--token`, `--force`, `--json` |
+| `haldir peer apply` | Installs an enrollment bundle on a node and joins it to the mesh | `--bundle <file>` \| `--token <tok>`, `--config /etc/haldir/haldir.toml`, `--pki-dir <dir>`, `--nft-out <file>`, `--systemd-dropin <file>` \| `--install-systemd-dropin` (writes `/etc/systemd/system/haldir.service.d/30-peer.conf`), `--json` |
 | `haldir peer status` | Checks every mesh peer: round-trip time, version, bans, certificate expiry | `--config <path>`, `--json` |
-| `haldir peer revoke` | Cuts off a compromised peer without a restart | `--cert <crt>` \| `--serial <hex>`, `--node-id <id>`, `--remove-cidr <cidr>`, `--remove-url <url>`, `--config <path>`, `--json` |
-| `haldir sim` | Runs deterministic simulation testing (DST) with injected faults | `--seeds <n>`, `--ticks <n>`, `--seed 1`, `--mode standalone\|inline` |
+| `haldir peer revoke` | Cuts off a compromised peer without a restart | `--cert <crt>` \| `--serial <hex>`, `--node-id <16-hex-id>`, `--remove-cidr <cidr>`, `--remove-url <url>` (both repeatable), `--config /etc/haldir/haldir.toml`, `--json` |
+| `haldir sim` | Runs deterministic simulation testing (DST) with injected faults | `--seeds <n>`, `--ticks <n>` (both required), `--seed 1`, `--mode standalone\|inline` (default: alternating) |
 | `haldir eval` | Runs the deterministic Honeyval adversarial deception benchmark | `--seed 1` |
 
 <details>
@@ -323,12 +323,12 @@ sudo systemctl reload haldir
   Invalid TOML, corrupt TLS PEM files, or unreadable secrets abort the reload before any subsystem changes. The running config and active certificates stay as they are, and `haldir_config_reload_failed_total` goes up. Successful reloads increment `haldir_config_reloads_total`.
 </Aside>
 
-Most settings apply on reload; a few need a restart:
+Most settings apply on reload; a few need a restart. [Configuration](../configuration/) says for every key which of the two it is.
 
 | Scope | Configuration keys |
 | --- | --- |
-| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs` (HTTP, SSH, Tetragon, Decoy, `BanTable`, firewall, XDP, PeerSync, Cloudflare, CrowdSec), `shadow_mode` (all subsystems), `trusted_proxies` (HTTP & SSH), `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, **TLS & Peer mTLS/PQ keys & instant revocation** (`http.tls_cert_path`/`tls_key_path` on TCP + QUIC/HTTP/3, plus `http.peer_allowed_cidrs`, `http.peer_ml_dsa_verify_keys`, `http.peer_tls_revoked_serials`, `http.peer_revoked_node_ids`, and `http.peer_tls_cert_path`/`peer_tls_key_path`/`peer_tls_client_ca_path`), `[waf]` (all Zero-Rule WAF toggles including XXE/SSTI/NoSQLi/multipart, `script_probe_threshold`, `response_dlp_*`, `mode`, `inspect_post_body_bytes`, `rate_limit_rpm`, `login_attempt_limit`, `login_*_paths`, `exclude_paths`), `[sentinel]` (`mode`, `shadow_threshold`, `tarpit_threshold`, `anomaly_enforce`, `anomaly_mse_threshold`, `min_window_events`, `tarpit_ttl_secs`, `HALDIR_SENTINEL_SECRET`), `http.maze_template`, `http.auto_camouflage`, `http.camouflage_probe_url`, `http.exploit_traps`, `http.inject_web_canaries`, `http.inject_json_canaries`, `http.bait_path_prefix`, `http.allowed_origin`, `http.enable_websocket`, `http.preserve_host`, `http.client_ip_header`, SSH auth policy (`accepted_credentials`, `allow_any_publickey`, `reject_first_n_auth_attempts`), cached stealth/JSON-LD/SourceMap/MCP web bait, SQLite canaries, `[canary]` keyring, `HALDIR_INGEST_SECRET`, `HALDIR_PEER_SECRET` and the `ML-DSA-65` keypair (incoming and outgoing requests), the webhook secret, `[classifier]` |
-| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.check_unix_socket`, `http.peer_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.max_connections_per_ip`, turning TLS on or off (`http.tls_cert_path`, `http.peer_tls_cert_path`), `http.enable_http2`, `http.enable_http3`, `http.http3_listen_addr`, `http.inline_proxy_permits`, `http.tarpit_permits`, structural `[ssh]`/`[decoy_services]`/`[tetragon]`/`[sentinel]` (`enabled`, `socket_path`, `queue_capacity`) bind settings, `[router]`, `[storage]`, `[llm]`, `[enforce]` (including the client certificate for outgoing peer requests and the Cloudflare, CrowdSec and alert credentials), `[observability]` |
+| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs` (HTTP, SSH, Tetragon, Decoy, `BanTable`, firewall, XDP, PeerSync, Cloudflare, CrowdSec), `shadow_mode` (all subsystems), `trusted_proxies` (HTTP & SSH), `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, **TLS & Peer mTLS/PQ keys & instant revocation** (`http.tls_cert_path`/`tls_key_path` on TCP + QUIC/HTTP/3, plus `http.peer_allowed_cidrs`, `http.peer_ml_dsa_verify_keys`, `http.peer_tls_revoked_serials`, `http.peer_revoked_node_ids`, and `http.peer_tls_cert_path`/`peer_tls_key_path`/`peer_tls_client_ca_path`), `[waf]` (all Zero-Rule WAF toggles including XXE/SSTI/NoSQLi/multipart, `script_probe_threshold`, `response_dlp_*`, `mode`, `inspect_post_body_bytes`, `rate_limit_rpm`, `login_attempt_limit`, `login_*_paths`, `exclude_paths`), `[sentinel]` (`mode`, `shadow_threshold`, `tarpit_threshold`, `anomaly_enforce`, `anomaly_mse_threshold`, `min_window_events`, `tarpit_ttl_secs`, `HALDIR_SENTINEL_SECRET`), `http.maze_template`, `http.tarpit_sink`, `http.upstream_header_timeout_secs`, `http.auto_camouflage`, `http.camouflage_probe_url`, `http.exploit_traps`, `http.inject_web_canaries`, `http.inject_json_canaries`, `http.bait_path_prefix`, `http.allowed_origin`, `http.enable_websocket`, `http.preserve_host`, `http.client_ip_header`, SSH auth policy (`accepted_credentials`, `allow_any_publickey`, `reject_first_n_auth_attempts`), cached stealth/JSON-LD/SourceMap/MCP web bait, SQLite canaries, `[canary]` keyring, `HALDIR_INGEST_SECRET`, `HALDIR_PEER_SECRET` and the `ML-DSA-65` keypair (incoming and outgoing requests), the webhook secret, `[classifier]` |
+| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.check_unix_socket`, `http.peer_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.max_connections_per_ip`, turning TLS on or off (`http.tls_cert_path`, `http.peer_tls_cert_path`), `http.enable_http2`, `http.enable_http3`, `http.http3_listen_addr`, `http.inline_proxy_permits`, `http.tarpit_permits`; in `[ssh]`: `enabled`, `listen_addr`, `banner`, `host_key_path`, `proxy_protocol_v2`, `ssh_tarpit_permits`, `max_session_duration_secs`; in `[sentinel]`: `enabled`, `socket_path`, `secret_env`, `queue_capacity`; any change in `[tetragon]`, `[decoy_services]`, `[router]`, `[storage]`, `[llm]`, `[enforce]` (including the client certificate for outgoing peer requests and the Cloudflare, CrowdSec and alert credentials) and `[observability]` |
 
 A reload that finds changed restart-only settings names them in a warning (`fields=[...]`), and so does every later one until the daemon is restarted or the change is reverted. `haldir reload` prints their number, which is also the gauge `haldir_config_restart_required`. Until then the listeners keep working as they were started.
 
@@ -356,7 +356,7 @@ Ship `deploy/observability/prometheus-alerts.yml` to watch runtime health, kerne
 | `HaldirTlsCertificateExpires` | `haldir_tls_certificate_expiry_timestamp_seconds - time() < 10 * 86400` | `1h` | `critical` |
 | `HaldirOutboxDeadLetters` | `increase(haldir_outbox_dead_letter_total[5m]) > 0` | `1m` | `critical` |
 | `HaldirZeroRuleWafBurst` | `sum(increase(haldir_waf_detections_total[5m])) > 25` | `1m` | `warning` |
-| `HaldirLateralOrDecoyActivity` | `ssh_lateral + decoy_service + internal_api_decoys > 0` | `0m` | `critical` |
+| `HaldirLateralOrDecoyActivity` | Sum of `increase()` over 5m of `haldir_ssh_lateral_movement_total`, `haldir_decoy_service_events_total` and `haldir_internal_api_decoys_total` `> 0` | `0m` | `critical` |
 | `HaldirXdpDropSurge` | `sum(increase(haldir_xdp_packets_total{action="drop"}[5m])) > 1000` | `1m` | `warning` |
 
 With `enforce.firewall_backend` set to `nftables` or `pf`, Haldir runs without Landlock on purpose and exports `haldir_landlock_skipped_for_firewall 1`, so `HaldirLandlockDisabled` stays quiet there.
@@ -374,7 +374,7 @@ Haldir never takes a key or token as a plain value in `haldir.toml`. Load secret
 | Secret | Where Haldir looks, in order |
 | --- | --- |
 | Canary node key | `canary.secret_env` (`HALDIR_CANARY_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-node.key` (mode `0600`) |
-| Peer sync HMAC key | `enforce.peer_secret_env` (`HALDIR_PEER_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-peer.key` (mode `0600`) |
+| Peer sync HMAC key | `enforce.peer_secret_env` (unset by default; `haldir peer apply` sets `HALDIR_PEER_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-peer.key` (mode `0600`) |
 | Sentinel IPC BLAKE3 key | `sentinel.secret_env` (`HALDIR_SENTINEL_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-sentinel.key` (mode `0600`) |
 | Ingest & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
 | `ML-DSA-65` webhook & peer-sync keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.pk` (mode `0644`) and `haldir-mldsa65.sk` (mode `0600`) |
@@ -401,4 +401,4 @@ On Linux 5.13 and later, `haldir run` confines itself with Landlock `ABI::V5` be
 
 ### Logs for your SIEM
 
-With `log_format = "json"`, or when output is not a terminal, Haldir skips the ASCII startup banner and writes flat top-level NDJSON (`flatten_event`, no Rust `Debug` dumps). `observability.audit_jsonl_path` rotates at `audit_max_bytes` (default 50 MiB) and keeps `audit_max_backups` (default 5) files with mode `0600`.
+With `observability.log_format = "json"` (the default; the other value is `"pretty"`), or when output is not a terminal, Haldir skips the ASCII startup banner and writes flat top-level NDJSON (`flatten_event`, no Rust `Debug` dumps). `observability.audit_jsonl_path` rotates at `audit_max_bytes` (default 50 MiB) and keeps `audit_max_backups` (default 5) files with mode `0600`.
