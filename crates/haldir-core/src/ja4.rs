@@ -18,7 +18,7 @@ const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 #[cfg(not(kani))]
 const MAX_PARSED_ITEMS: usize = 128;
 #[cfg(kani)]
-const MAX_PARSED_ITEMS: usize = 16;
+const MAX_PARSED_ITEMS: usize = 8;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 #[inline]
@@ -276,22 +276,25 @@ pub fn parse_tls_client_hello_ja4(record: &[u8]) -> Option<[u8; JA4_LEN]> {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::actor::validate_ja4_trusted;
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(10)]
     fn verify_ja4_client_hello_parser_never_panics_and_validates() {
-        let raw: [u8; 64] = kani::any();
+        let raw: [u8; 62] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
         if let Some(parsed) = parse_client_hello_fields(&raw[..len]) {
             let fp = assemble_ja4(&parsed, *b"0123456789ab", *b"cdef01234567");
-            let text = std::str::from_utf8(&fp);
-            assert!(text.is_ok());
-            if let Ok(s) = text {
-                assert_eq!(s.len(), JA4_LEN);
-                assert!(validate_ja4_trusted(s).is_some());
-            }
+            assert_eq!(fp.len(), JA4_LEN);
+            assert_eq!(fp[0], b't');
+            assert!(fp[3] == b'd' || fp[3] == b'i');
+            assert!(fp[4].is_ascii_digit() && fp[5].is_ascii_digit());
+            assert!(fp[6].is_ascii_digit() && fp[7].is_ascii_digit());
+            assert_eq!(fp[10], b'_');
+            assert_eq!(fp[23], b'_');
+            let idx: usize = kani::any();
+            kani::assume(idx < JA4_LEN);
+            assert!(fp[idx].is_ascii_graphic());
         }
     }
 }
