@@ -13,9 +13,13 @@ use reqwest::redirect::Policy;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+use crate::entries::EntryKeeper;
 use crate::pq_sign::PqSigningKeyPair;
 use crate::signing_secrets::RotatingKeys;
 use crate::{EnforceError, Enforcer, OutboundSecrets, encode_hex_lower};
+
+#[path = "webhook_release.rs"]
+mod release;
 
 /// HTTP header carrying the HMAC-SHA256 signature (`sha256=<hex>`) over raw body bytes.
 pub const HEADER_SIGNATURE_256: &str = "X-Haldir-Signature-256";
@@ -34,6 +38,7 @@ pub struct WebhookEnforcerConfig {
     pub webhook_secret: Vec<u8>,
     pub timeout: Duration,
     pub ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
+    pub send_unbans: bool,
 }
 
 impl fmt::Debug for WebhookEnforcerConfig {
@@ -43,6 +48,7 @@ impl fmt::Debug for WebhookEnforcerConfig {
             .field("webhook_secret", &"<redacted>")
             .field("timeout", &self.timeout)
             .field("ml_dsa_keypair", &self.ml_dsa_keypair)
+            .field("send_unbans", &self.send_unbans)
             .finish()
     }
 }
@@ -55,7 +61,14 @@ impl WebhookEnforcerConfig {
             webhook_secret,
             timeout,
             ml_dsa_keypair: None,
+            send_unbans: false,
         }
+    }
+
+    /// Opts into signed unban notifications (`EntryKeeper`) when an operator lifts a ban.
+    pub fn with_send_unbans(mut self, send_unbans: bool) -> Self {
+        self.send_unbans = send_unbans;
+        self
     }
 
     /// Enables dual post-quantum `ML-DSA-65` request signing alongside HMAC-SHA256.
@@ -80,6 +93,7 @@ pub struct WebhookEnforcer {
     client: reqwest::Client,
     url: String,
     keys: RotatingKeys,
+    send_unbans: bool,
 }
 
 impl fmt::Debug for WebhookEnforcer {
@@ -88,6 +102,7 @@ impl fmt::Debug for WebhookEnforcer {
             .field("url", &self.url)
             .field("webhook_secret", &"<redacted>")
             .field("ml_dsa_keypair", &self.keys.load().ml_dsa)
+            .field("send_unbans", &self.send_unbans)
             .finish()
     }
 }
@@ -129,14 +144,23 @@ impl WebhookEnforcer {
             client,
             url: parsed.to_string(),
             keys: RotatingKeys::new(cfg.webhook_secret, cfg.ml_dsa_keypair),
+            send_unbans: cfg.send_unbans,
         })
     }
 
     async fn send_command(&self, cmd: &EnforcementCommand) -> Result<(), EnforceError> {
         let body = serde_json::to_vec(cmd)?;
+        let idem_key = encode_hex_lower(&cmd.idempotency_key);
+        self.post_signed_json(body, &idem_key).await
+    }
+
+    pub(crate) async fn post_signed_json(
+        &self,
+        body: Vec<u8>,
+        idem_key: &str,
+    ) -> Result<(), EnforceError> {
         let keys = self.keys.load();
         let sig_256 = compute_hmac_sha256_header(&keys.hmac, &body)?;
-        let idem_key = encode_hex_lower(&cmd.idempotency_key);
 
         let mut req = self
             .client
@@ -184,6 +208,10 @@ impl Enforcer for WebhookEnforcer {
 
     fn replace_secrets(&self, secrets: OutboundSecrets<'_>) {
         self.keys.rotate(secrets.webhook, secrets.ml_dsa);
+    }
+
+    fn entries(&self) -> Option<&dyn EntryKeeper> {
+        self.send_unbans.then_some(self)
     }
 }
 

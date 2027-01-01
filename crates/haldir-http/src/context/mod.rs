@@ -98,6 +98,7 @@ pub(crate) fn resolve_request_context_lazy(
         trusted_peer,
         actor_key: ActorKey::Ip(client_ip),
         fingerprint: None,
+        tls_ja4: peer.tls_ja4,
         method: audit_method(method),
     };
     (ctx, use_session)
@@ -105,7 +106,7 @@ pub(crate) fn resolve_request_context_lazy(
 
 pub(crate) fn materialize_session_actor(ctx: &mut RequestContext, use_session: bool, headers: &HeaderMap) {
     if !use_session || ctx.fingerprint.is_some() { return; }
-    let fp = compute_http_fingerprint_lazy(ctx.effective_peer_trusted, "", headers);
+    let fp = compute_http_fingerprint_lazy(ctx.effective_peer_trusted, ctx.tls_ja4.as_ref(), "", headers);
     ctx.actor_key = ActorKey::Session { ip: ctx.client_ip, fingerprint: fp };
     ctx.fingerprint = Some(fp);
 }
@@ -132,22 +133,32 @@ impl<'a> IntoIterator for HeaderNames<'a> {
     }
 }
 
-pub(crate) fn compute_http_fingerprint_lazy(
+pub(crate) fn effective_ja4<'a>(
     effective_peer_trusted: bool,
-    _method: &str,
-    headers: &HeaderMap,
-) -> [u8; 16] {
-    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let ja4 = if effective_peer_trusted {
-        headers
+    tls_ja4: Option<&'a [u8; 36]>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    if effective_peer_trusted
+        && let Some(hdr) = headers
             .get_all(&X_JA4)
             .iter()
             .next_back()
             .and_then(|v| v.to_str().ok())
             .and_then(validate_ja4_trusted)
-    } else {
-        None
-    };
+    {
+        return Some(hdr);
+    }
+    tls_ja4.and_then(|raw| std::str::from_utf8(raw).ok())
+}
+
+pub(crate) fn compute_http_fingerprint_lazy(
+    effective_peer_trusted: bool,
+    tls_ja4: Option<&[u8; 36]>,
+    _method: &str,
+    headers: &HeaderMap,
+) -> [u8; 16] {
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let ja4 = effective_ja4(effective_peer_trusted, tls_ja4, headers);
     compute_http_fingerprint_lower_iter(HeaderNames(headers), ua, ja4)
 }
 
@@ -157,7 +168,7 @@ pub(crate) fn resolve_fingerprint_hex(
     headers: &HeaderMap,
 ) -> String {
     let fp = ctx.fingerprint.unwrap_or_else(|| {
-        compute_http_fingerprint_lazy(ctx.effective_peer_trusted, method, headers)
+        compute_http_fingerprint_lazy(ctx.effective_peer_trusted, ctx.tls_ja4.as_ref(), method, headers)
     });
     let mut out = [0u8; 32];
     for (idx, byte) in fp.iter().enumerate() {

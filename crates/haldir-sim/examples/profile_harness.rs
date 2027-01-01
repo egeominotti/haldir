@@ -11,8 +11,9 @@ use std::time::Instant;
 use haldir_core::{
     ActorClass, ActorKey, AuditRecord, CanaryEngine, CanaryId, CanaryKind, CanaryTripRecord,
     CognitiveTarpit, ContainmentState, EnforcementAction, EnforcementCommand, KeyRing,
-    MazeTemplate, PassiveOnlySanitizer, compute_http_fingerprint, detect_exploit_with_source,
-    normalize_path, normalize_path_cow,
+    MazeTemplate, PassiveOnlySanitizer, SinkSubmission, TarpitSinkMode, compute_http_fingerprint,
+    derive_sink_actor_id, detect_exploit_with_source, evaluate_tarpit_sink, normalize_path,
+    normalize_path_cow, parse_tls_client_hello_ja4,
 };
 use haldir_enforce::{BanTable, plan_xdp_update};
 use haldir_storage::SqliteStore;
@@ -170,6 +171,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
+    if run_one("ja4_client_hello") {
+        let ch = sample_tls13_client_hello();
+        results.push(run_bench("ja4_client_hello", iters, || {
+            let r = parse_tls_client_hello_ja4(black_box(&ch));
+            let _ = black_box(r);
+        }));
+    }
+
+    if run_one("tarpit_sink_stealth") {
+        let secret = [0x77u8; 32];
+        let actor = derive_sink_actor_id(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 14)),
+            Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) Chrome/131.0"),
+            Some("t13d1516h2_8daaf6152771_b0da82dd1658"),
+        );
+        let path = normalize_path("/api/v2/export/snapshot")?;
+        let sub = SinkSubmission::default();
+        let sink_iters = (iters / 20).max(500);
+        results.push(run_bench("tarpit_sink_stealth", sink_iters, || {
+            let r = evaluate_tarpit_sink(
+                TarpitSinkMode::Stealth,
+                black_box(&secret),
+                black_box(actor),
+                black_box(&path),
+                black_box("https://dmluxurybrands.com"),
+                MazeTemplate::Enterprise,
+                None,
+                false,
+                black_box(&sub),
+            );
+            let _ = black_box(r);
+        }));
+    }
+
+    if run_one("tarpit_sink_tetris") {
+        let secret = [0x77u8; 32];
+        let actor = derive_sink_actor_id(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 15)),
+            Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) Chrome/131.0"),
+            Some("t13d1516h2_8daaf6152771_b0da82dd1658"),
+        );
+        let path = normalize_path("/admin/console")?;
+        let sub = SinkSubmission { rot: Some(1), col: Some(4), ..SinkSubmission::default() };
+        let sink_iters = (iters / 20).max(500);
+        results.push(run_bench("tarpit_sink_tetris", sink_iters, || {
+            let r = evaluate_tarpit_sink(
+                TarpitSinkMode::Tetris,
+                black_box(&secret),
+                black_box(actor),
+                black_box(&path),
+                black_box("https://dmluxurybrands.com"),
+                MazeTemplate::Enterprise,
+                None,
+                false,
+                black_box(&sub),
+            );
+            let _ = black_box(r);
+        }));
+    }
+
     if run_one("sanitizer_passive") {
         let tarpit = CognitiveTarpit::with_template(
             [0x77u8; 32],
@@ -294,4 +355,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("{}", serde_json::to_string_pretty(&HarnessOutput { results })?);
     Ok(())
+}
+
+fn sample_tls13_client_hello() -> Vec<u8> {
+    let mut body = Vec::with_capacity(256);
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+    body.extend_from_slice(&[0xab; 32]); // client random
+    body.push(32); // session id len
+    body.extend_from_slice(&[0xcd; 32]);
+    let ciphers: [u16; 7] = [0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02f, 0xc02b, 0xcca9];
+    body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
+    for c in ciphers {
+        body.extend_from_slice(&c.to_be_bytes());
+    }
+    body.extend_from_slice(&[1, 0]); // compression methods: null
+    let mut exts = Vec::with_capacity(128);
+    let push_ext = |buf: &mut Vec<u8>, et: u16, data: &[u8]| {
+        buf.extend_from_slice(&et.to_be_bytes());
+        buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        buf.extend_from_slice(data);
+    };
+    push_ext(&mut exts, 0x1a1a, &[]); // GREASE
+    let host = b"shop.example.com";
+    let mut sni = Vec::with_capacity(host.len() + 5);
+    sni.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+    sni.push(0);
+    sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    sni.extend_from_slice(host);
+    push_ext(&mut exts, 0x0000, &sni);
+    push_ext(&mut exts, 0x0010, &[0, 12, 2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']);
+    push_ext(&mut exts, 0x002b, &[6, 0x2a, 0x2a, 0x03, 0x04, 0x03, 0x03]);
+    push_ext(&mut exts, 0x000d, &[8, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03]);
+    push_ext(&mut exts, 0x000a, &[0, 6, 0x11, 0xec, 0x00, 0x1d, 0x00, 0x17]); // X25519MLKEM768 + X25519 + P256
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let hs_len = body.len();
+    let mut rec = Vec::with_capacity(hs_len + 9);
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&((hs_len + 4) as u16).to_be_bytes());
+    rec.push(0x01);
+    rec.extend_from_slice(&[(hs_len >> 16) as u8, (hs_len >> 8) as u8, hs_len as u8]);
+    rec.extend_from_slice(&body);
+    rec
 }

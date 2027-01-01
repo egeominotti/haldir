@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PeerAuditResponse, PeerHealthResponse,
-    PeerSnapshotResponse,
+    AuditRecord, PEER_AUDIT_PATH, PEER_HEALTH_PATH, PEER_SNAPSHOT_PATH, PeerAuditResponse,
+    PeerHealthResponse, PeerSnapshotResponse,
 };
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 
 use crate::{EnforceError, OutboundSecrets};
@@ -143,9 +143,36 @@ impl PeerMeshClient {
     }
 
     /// Fetches bounded recent audit events from `peer_url` for cross-server `haldir report --fleet`.
+    /// Decodes records individually so a newer peer emitting an unknown future action/variant skips
+    /// only that record (counted in [`PeerAuditResponse::skipped_events`]) instead of failing the peer.
     pub async fn fetch_audit(&self, peer_url: &str) -> Result<PeerAuditResponse, EnforceError> {
+        #[derive(Deserialize)]
+        struct RawPeerAuditResponse {
+            version: u8,
+            origin_node_id: String,
+            generated_at_ms: u64,
+            #[serde(default)]
+            events: Vec<serde_json::Value>,
+        }
         let peer = self.find_peer(peer_url)?;
-        self.signed_get(peer, PEER_AUDIT_PATH).await
+        let resp = self.signed_request(peer, "GET", PEER_AUDIT_PATH, None).await?;
+        let bytes = read_bounded_bytes(resp, MAX_PEER_RESPONSE_BYTES).await?;
+        let raw: RawPeerAuditResponse = serde_json::from_slice(&bytes)?;
+        let mut events = Vec::with_capacity(raw.events.len());
+        let mut skipped_events = 0usize;
+        for item in raw.events {
+            match serde_json::from_value::<AuditRecord>(item) {
+                Ok(record) => events.push(record),
+                Err(_) => skipped_events += 1,
+            }
+        }
+        Ok(PeerAuditResponse {
+            version: raw.version,
+            origin_node_id: raw.origin_node_id,
+            generated_at_ms: raw.generated_at_ms,
+            events,
+            skipped_events,
+        })
     }
 
     /// Finds the configured peer that `peer_url` is, or is a path below. One base URL can be the

@@ -34,9 +34,6 @@ use crate::trapped::decoy_for_trapped;
 use crate::upload_progress::UploadProgress;
 use crate::vlm_traps::check_route;
 
-/// Longest wait for the upstream response headers once the request body stops moving.
-const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
-
 enum InlineDecision {
     Forward,
     BadRequest(&'static str),
@@ -67,10 +64,7 @@ async fn handle_inline_proxy(
 }
 
 async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>, req: Request<Body>) -> Response {
-    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
+    let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None));
     let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), state);
     let decision = match decide_inline(state, &ctx, req.uri(), req.headers()) {
         Ok(d) => d,
@@ -206,13 +200,14 @@ async fn forward_upstream(
     };
 
     let client_ip = ctx.client_ip;
-    let (inject_any_canaries, inspect_response_dlp, allowlisted, preserve_host) = {
+    let (inject_any_canaries, inspect_response_dlp, allowlisted, preserve_host, upstream_header_timeout) = {
         let policy = state.policy();
         (
             policy.http.inject_web_canaries || policy.http.inject_json_canaries,
             policy.waf.response_dlp_enabled,
             policy.is_allowlisted(client_ip),
             policy.http.preserve_host,
+            Duration::from_secs(policy.http.upstream_header_timeout_secs),
         )
     };
     let site = VisitedSite {
@@ -247,7 +242,7 @@ async fn forward_upstream(
     }
 
     let app = state.upstream.clone();
-    let sent = async move { upload.timeout(UPSTREAM_HEADER_TIMEOUT, app.send(upstream_req)).await };
+    let sent = async move { upload.timeout(upstream_header_timeout, app.send(upstream_req)).await };
     let answered = match permit.at_the_app(sent).await {
         Ok(answered) => answered,
         Err(busy) => return busy,

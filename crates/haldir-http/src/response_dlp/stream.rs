@@ -242,6 +242,7 @@ fn clone_request_context(ctx: &RequestContext) -> RequestContext {
         trusted_peer: ctx.trusted_peer,
         actor_key: ctx.actor_key.clone(),
         fingerprint: ctx.fingerprint,
+        tls_ja4: ctx.tls_ja4,
         method: ctx.method,
     }
 }

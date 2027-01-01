@@ -57,7 +57,8 @@ pub(crate) async fn build_enforcers(
             url,
             secret,
             Duration::from_millis(cfg.enforce.webhook_timeout_ms),
-        );
+        )
+        .with_send_unbans(cfg.enforce.webhook_send_unbans);
         if let Some(kp) = secrets.ml_dsa_keypair.as_ref() {
             wh_cfg = wh_cfg.with_shared_ml_dsa_keypair(Arc::clone(kp));
         }

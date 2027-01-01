@@ -717,11 +717,33 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
         "{express}"
     );
 
+    // Verify `emit-bait --format robots` outputs only the Disallow prefix (never the secret token).
+    let robots_out = Command::new(bin)
+        .args(["emit-bait", "--format", "robots", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .expect("run emit-bait robots");
+    assert!(robots_out.status.success(), "{}", String::from_utf8_lossy(&robots_out.stderr));
+    let robots_text = String::from_utf8_lossy(&robots_out.stdout);
+    assert!(
+        robots_text.contains(&format!("Disallow: {prefix}/")),
+        "emit-bait --format robots missing Disallow prefix `{prefix}/`:\n{robots_text}"
+    );
+    assert!(
+        !robots_text.contains(&token),
+        "emit-bait --format robots must never leak the exact canary token:\n{robots_text}"
+    );
+
     // Backward-compatible render_bait_snippet uses neutral default prefix + RFC 8288 Link.
     for fmt in BaitFormat::ALL {
         let default_snip = render_bait_snippet(fmt, "tok_compat");
-        assert!(default_snip.contains("/assets/v2/manifest/tok_compat"));
-        assert!(default_snip.contains("describedby"));
+        if fmt == BaitFormat::Robots {
+            assert!(default_snip.contains("Disallow: /assets/v2/manifest/"));
+            assert!(!default_snip.contains("tok_compat"));
+        } else {
+            assert!(default_snip.contains("/assets/v2/manifest/tok_compat"));
+            assert!(default_snip.contains("describedby"));
+        }
         assert!(!default_snip.contains("X-Api-Schema-Ref"));
         assert!(!default_snip.contains("/_internal/audit/"));
         assert!(!default_snip.contains("Automated audit"));

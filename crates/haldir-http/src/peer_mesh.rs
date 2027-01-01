@@ -262,6 +262,7 @@ pub(crate) async fn handle_peer_audit(
             origin_node_id: derive_peer_node_id(&state.node_secret),
             generated_at_ms: now_ms,
             events,
+            skipped_events: 0,
         }),
     )
         .into_response()

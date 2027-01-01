@@ -211,8 +211,5 @@ fn answer_to_canary(state: &HttpState, ctx: &RequestContext, method: &Method, ur
 }
 
 fn resolve_peer(peer_ext: Option<Extension<PeerInfo>>) -> PeerInfo {
-    peer_ext.map(|e| e.0).unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    })
+    peer_ext.map(|e| e.0).unwrap_or(PeerInfo::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None))
 }

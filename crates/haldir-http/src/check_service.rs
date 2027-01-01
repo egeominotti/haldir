@@ -156,7 +156,7 @@ pub(crate) async fn accept_check_loop(
                 if let Err(err) = stream.set_nodelay(true).and_then(|()| enable_keepalive(&stream)) {
                     debug!(error = %err, "failed to set TCP_NODELAY or SO_KEEPALIVE on check conn");
                 }
-                let peer = PeerInfo { tcp_peer: canonical_ip(remote_addr.ip()), proxy_v2_ip: None };
+                let peer = PeerInfo::new(canonical_ip(remote_addr.ip()), None);
                 let (st, rx, timeout) = (state.clone(), shutdown_rx.clone(), opts.header_read_timeout);
                 conns.spawn(async move {
                     let _permit = permit;

@@ -5,6 +5,38 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.25] - 2027-01-01
+
+Closed every documented code-fixable known limit across session fingerprinting, native inline TLS JA4 extraction, inline upstream timeouts, `forward_auth` `robots.txt` emission, real LLM token usage accounting, forward-compatible fleet reporting, opt-in signed webhook unbans, and Proxmox KVM profiling for `http.tarpit_sink` & JA4 parsing. Verified end-to-end on Debian 13 Linux `6.12.118` Proxmox KVM (`D01..D19` `32/32` PASS, `haldir-http` `158/158` PASS, `haldir-decoy` `17/17` PASS, live 6-feature E2E PASS, 4-pillar Proxmox KVM profiling PASS, TLA+ `everystate` PASS, DST 200 seeds `0` violations, Honeyval `0.0000` benign FP, 8/8 agent invariants).
+
+### Added
+
+- **Native inline TLS ClientHello JA4 extraction (`crates/haldir-core/src/ja4.rs`, `crates/haldir-http/src/{conn.rs,state.rs,context/mod.rs,tarpit_sink.rs,auth_check.rs}`):**
+  - Pure Sans-IO, zero-`unsafe`, zero-allocation FoxIO JA4 parser (`parse_tls_client_hello_ja4(record: &[u8]) -> Option<[u8; 36]>`, GREASE filtering, SNI `d`/`i`, ALPN `h2`/`h1`/`00`, `supported_versions`, `signature_algorithms`, SHA-256 12-hex hashes) verified by the **22nd Kani CBMC proof** (`verify_ja4_client_hello_parser_never_panics_and_validates`) and `proptest`.
+  - `haldir-http` peeks up to `4 KiB` of the raw TCP ClientHello via `MSG_PEEK` before the `rustls` PQ-TLS 1.3 handshake (`X25519MLKEM768` fits cleanly) and propagates `tls_ja4: Option<[u8; 36]>` (`Copy`, zero heap alloc) into `PeerInfo`, `RequestContext`, `compute_http_fingerprint`, `tarpit_sink`, and `haldir-sentinel` (preferring trusted proxy `X-JA4` when present, falling back to native TLS JA4 in direct inline TLS deployments).
+- **Configurable inline upstream header timeout (`http.upstream_header_timeout_secs`) & `haldir emit-bait --format robots`:**
+  - Replaced hardcoded `15s` inline upload-to-header timeout with validated `http.upstream_header_timeout_secs` (`1..=600`, default `15`, live `SIGHUP` hot-reloadable) in `crates/haldir-core/src/policy/{surfaces.rs,surfaces_validate.rs}` and `crates/haldir-http/src/inline_proxy.rs`.
+  - Added `robots` as the 14th format to `haldir emit-bait` (`crates/haldir-cli/src/bait_emit.rs`), emitting only the node-derived `Disallow: <stealth_prefix>/` directive without leaking the canary token so `forward_auth` operators can copy/paste into `/robots.txt`.
+- **Opt-in signed webhook unban delivery (`enforce.webhook_send_unbans`, default `false`):**
+  - Implemented `EntryKeeper` (`crates/haldir-enforce/src/webhook_release.rs`, added `"webhook"` to `ENTRY_DRIVERS`) on `WebhookEnforcer` when `enforce.webhook_send_unbans = true`, delivering dual-signed (`X-Haldir-Signature-256` HMAC-SHA256 + optional `X-Haldir-Signature-ML-DSA-65` + `Idempotency-Key`) `{"event":"unban","target":"<cidr>","ip":"<host>","reason":"operator_unban"}` payloads through `OutboxWorker` / `ReleaseDesk` (`HaldirRelease.tla`). Existing webhook receivers stay unaffected when omitted (`false`).
+
+### Changed
+
+- **Order-invariant HTTP session fingerprinting (`crates/haldir-core/src/actor_fp.rs`):**
+  - Bumped BLAKE3 session fingerprint domain to `haldir-http-fp-v3` and sorted filtered header names canonically on a zero-allocation `[&str; 64]` stack array (`Vec<&str>` overflow fallback `> 64`), eliminating Chromium wire-header-order session drift behind Nginx (`sentinel-v4` `18.0%` Nginx FP cause) at `342.4 ns/op` (`0` heap allocs).
+- **Real LLM provider token usage accounting (`crates/haldir-llm`, `crates/haldir-http/src/llm_tarpit.rs`, `crates/haldir-ssh/src/shell.rs`):**
+  - Deserialized provider `usage` envelopes (`total_tokens`, `prompt_tokens + completion_tokens`, or Anthropic `input_tokens + output_tokens`) in `OpenAiCompatLlm`, added `tokens_used: Option<u32>` to `ShellSimResponse` and `HttpSimResponse`, settled actual reported tokens into `RouterState::release(id, actual_tokens)` (falling back to estimates only when omitted), and persisted real counts in SQLite `llm_call_events`.
+- **Forward-compatible `haldir report --fleet` (`crates/haldir-core/src/classifier/peer_mesh.rs`, `crates/haldir-enforce/src/sinks/peer_client.rs`, `crates/haldir-cli/src/report/fleet.rs`):**
+  - Decodes peer `/_haldir/ingest/peer-audit` streams per-record without rejecting unknown future top-level fields or `EnforcementAction`/enum variants, preserving all readable records from newer peers and surfacing skipped counts on stderr and in the report source header.
+
+### Profiling (Proxmox KVM `v0.3.25`, pinned core 0, ASLR off, `VM 906` purged cleanly)
+
+- **`ja4_client_hello`:** **`137.3 ns/op`** (`7.28M parses/s/core`, `0` heap allocations).
+- **`tarpit_sink_stealth` (`OverThink` + `CHeaT`):** **`3.73 µs/op`** (`3,730.6 ns/op`, `268k renders/s/core`).
+- **`tarpit_sink_tetris` (`Hatetris` / `Burgiel`):** **`8.01 µs/op`** (`8,008.6 ns/op`, `125k evaluations+renders/s/core`).
+- **`actor_fingerprint` (order-invariant v3, 15 headers):** **`342.4 ns/op`** (`0` heap allocations).
+- **4-pillar totals:** `perf stat` `4.10 IPC`, `5.09%` cache-misses, `0` branch-misses; live HTTP `/_haldir/check` `10,603.6 req/s`, `p50 1.198 ms`, `p99 5.02 ms`.
+
 ## [0.3.24] - 2027-01-01
 
 Zero-logic-change hot-path optimization pass across the inline reverse proxy, `/_haldir/check` data plane, Zero-Rule WAF lexers, exploit traps, and SQLite outbox—verified back-to-back BEFORE (`v0.3.23`) vs AFTER (`v0.3.24`) on an ephemeral 16-vCPU Proxmox KVM Linux 6.12 VM (`shadow_mode = false`, full prod config with WAF, Exploit Traps, Web Canaries, `wp_users_decoy`, and Landlock `ABI::V5`). Zero `unsafe` in userspace, zero behavior or security-invariant regressions.

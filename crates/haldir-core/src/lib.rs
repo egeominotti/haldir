@@ -12,6 +12,7 @@ pub mod decoys;
 pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
+pub mod ja4;
 mod moment;
 pub mod policy;
 pub mod proxy_v2;
@@ -67,6 +68,7 @@ pub use decoys::mcp::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpThing, McpTool, McpWord,
 };
 pub use decoys::{Story, render_exploit_decoy};
+pub use ja4::{JA4_LEN, parse_tls_client_hello_ja4};
 pub use moment::Moment;
 pub use policy::{
     BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,

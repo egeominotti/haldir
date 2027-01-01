@@ -10,7 +10,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use haldir_core::{
     SinkWords, TarpitSinkMode, derive_sink_actor_id, evaluate_tarpit_sink, normalize_path,
-    validate_ja4_trusted,
 };
 use haldir_enforce::BanVerdict;
 use tokio::sync::mpsc;
@@ -55,10 +54,7 @@ pub(crate) async fn tarpit_sink_standalone_middleware(
     if has_malicious_hop_by_hop_connection(req.headers()) {
         return bad_request_close_response("invalid connection header");
     }
-    let peer = req.extensions().get::<PeerInfo>().copied().unwrap_or(PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        proxy_v2_ip: None,
-    });
+    let peer = req.extensions().get::<PeerInfo>().copied().unwrap_or(PeerInfo::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None));
     let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), &state);
     match state.ban_table.check_with_credentials_fn(
         &ctx.actor_key,
@@ -193,16 +189,7 @@ fn serve_tarpit_sink_for_method(
     };
 
     let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let trusted_ja4 = if ctx.effective_peer_trusted {
-        headers
-            .get_all("x-ja4")
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .and_then(validate_ja4_trusted)
-    } else {
-        None
-    };
+    let trusted_ja4 = crate::context::effective_ja4(ctx.effective_peer_trusted, ctx.tls_ja4.as_ref(), headers);
     let actor = derive_sink_actor_id(ctx.client_ip, ua, trusted_ja4);
     let parsed = ParsedSubmission::from_request(&SinkWords::of(&state.node_secret), uri.query(), headers, body_bytes);
     let tarpit = state.tarpit();

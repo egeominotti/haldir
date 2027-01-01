@@ -105,7 +105,7 @@ impl Http3Conn {
         };
         metrics::counter!("haldir_http3_requests_total").increment(1);
         let (mut send_stream, recv_stream) = stream.split();
-        let peer = PeerInfo { tcp_peer: self.tcp_peer, proxy_v2_ip: None };
+        let peer = PeerInfo::new(self.tcp_peer, None);
         let resp = if req_head.headers().len() >= MOST_HEADERS {
             // Its client may never take the answer.
             drop(req_head);

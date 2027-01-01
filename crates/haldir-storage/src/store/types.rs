@@ -111,8 +111,14 @@ pub struct OutboxRow {
 
 /// Names of the enforcement drivers whose target keeps an entry per banned address or network, which
 /// an unban has to take back. An unban asks all of them, whichever are configured at the moment.
-pub const ENTRY_DRIVERS: [&str; 5] =
-    ["firewall_nftables", "firewall_pf", "ebpf_xdp", "cloudflare_waf_list", "crowdsec_lapi"];
+pub const ENTRY_DRIVERS: [&str; 6] = [
+    "firewall_nftables",
+    "firewall_pf",
+    "ebpf_xdp",
+    "cloudflare_waf_list",
+    "crowdsec_lapi",
+    "webhook",
+];
 
 /// Row in `driver_releases`: the entry for `target` has to leave `driver` at `due_ms`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1670,10 +1670,7 @@ async fn test_wave_b_m1_timestamp_bound_hmac_non_loopback_read_m3_unban_and_l4_m
     assert_eq!(after_unban.status(), StatusCode::OK);
 
     // M1 non-loopback GET /_haldir/admin/bans & /_haldir/admin/bait-snippet:
-    let non_loopback = PeerInfo {
-        tcp_peer: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
-        proxy_v2_ip: None,
-    };
+    let non_loopback = PeerInfo::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), None);
     let empty_static_sig = compute_hmac_sha256_header(INGEST_SECRET, b"").expect("empty hmac");
 
     // 1. Static empty-body MAC without X-Haldir-Timestamp -> 401!

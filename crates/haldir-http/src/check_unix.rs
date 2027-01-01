@@ -143,7 +143,7 @@ mod unix_impl {
         let conn_permits = Arc::new(Semaphore::new(opts.max_connections.max(1)));
         let (mut conns, mut pause_until) = (JoinSet::new(), Instant::now());
         if *shutdown_rx.borrow() { return Ok(()); }
-        let local_peer = PeerInfo { tcp_peer: IpAddr::V4(Ipv4Addr::LOCALHOST), proxy_v2_ip: None };
+        let local_peer = PeerInfo::new(IpAddr::V4(Ipv4Addr::LOCALHOST), None);
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => { if changed.is_err() || *shutdown_rx.borrow() { break; } }

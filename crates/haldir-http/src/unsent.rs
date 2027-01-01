@@ -160,7 +160,7 @@ mod tests {
     use super::*;
     use crate::places::{Ending, Places};
 
-    fn peer(n: u8) -> PeerInfo { PeerInfo { tcp_peer: IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)), proxy_v2_ip: None } }
+    fn peer(n: u8) -> PeerInfo { PeerInfo::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)), None) }
 
     fn next(body: &mut Body) -> Poll<Option<Bytes>> {
         let frame = Pin::new(body).poll_frame(&mut Context::from_waker(Waker::noop()));

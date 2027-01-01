@@ -4,8 +4,16 @@
 //! ([`compute_http_fingerprint_lower_iter`]) for callers backed by `http::HeaderMap` whose
 //! header names are already guaranteed lowercase ASCII.
 
-const FINGERPRINT_DOMAIN: &[u8] = b"haldir-http-fp-v2\0";
+const FINGERPRINT_DOMAIN: &[u8] = b"haldir-http-fp-v3\0";
 const FP_STACK_BUF_LEN: usize = 512;
+const FP_STACK_HEADERS: usize = 64;
+
+#[inline]
+fn cmp_ascii_lower(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
 
 fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -121,24 +129,43 @@ fn push_len_prefixed_ascii_lower(buf: &mut [u8], pos: &mut usize, s: &str, alrea
     true
 }
 
-fn compute_http_fingerprint_streaming<'a, I: IntoIterator<Item = &'a str>>(
-    header_names: I, kept_count: u64, ua: Option<&str>, ja4: Option<&str>, already_lower: bool,
+fn hash_sorted_slice(
+    sorted: &[&str], ua: Option<&str>, ja4: Option<&str>, already_lower: bool,
 ) -> [u8; 16] {
+    let mut buf = [0u8; FP_STACK_BUF_LEN];
+    let count_pos = FINGERPRINT_DOMAIN.len();
+    let mut pos = count_pos + 8;
+    let kept_count = sorted.len() as u64;
+    let mut stack_ok = buf
+        .get_mut(..count_pos)
+        .is_some_and(|slot| { slot.copy_from_slice(FINGERPRINT_DOMAIN); true })
+        && buf
+            .get_mut(count_pos..count_pos + 8)
+            .is_some_and(|slot| { slot.copy_from_slice(&kept_count.to_le_bytes()); true });
+    for &name in sorted {
+        if stack_ok && !push_len_prefixed_ascii_lower(&mut buf, &mut pos, name, already_lower) {
+            stack_ok = false;
+            break;
+        }
+    }
+    if stack_ok {
+        stack_ok = push_opt_len_prefixed(&mut buf, &mut pos, ua)
+            && push_opt_len_prefixed(&mut buf, &mut pos, ja4);
+    }
+    if stack_ok && let Some(filled) = buf.get(..pos) {
+        let digest = blake3::hash(filled);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest.as_bytes()[..16]);
+        return out;
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(FINGERPRINT_DOMAIN);
     hasher.update(&kept_count.to_le_bytes());
-    for name in header_names {
-        let ignored = if already_lower {
-            is_ignored_fingerprint_header_lower(name)
+    for &name in sorted {
+        if already_lower {
+            update_len_prefixed(&mut hasher, name.as_bytes());
         } else {
-            is_ignored_fingerprint_header(name)
-        };
-        if !ignored {
-            if already_lower {
-                update_len_prefixed(&mut hasher, name.as_bytes());
-            } else {
-                update_len_prefixed_ascii_lower(&mut hasher, name);
-            }
+            update_len_prefixed_ascii_lower(&mut hasher, name);
         }
     }
     for opt in [ua, ja4] {
@@ -153,38 +180,46 @@ fn compute_http_fingerprint_streaming<'a, I: IntoIterator<Item = &'a str>>(
     out
 }
 
+fn sort_header_names(names: &mut [&str], already_lower: bool) {
+    if already_lower {
+        names.sort_unstable();
+    } else {
+        names.sort_unstable_by(|a, b| cmp_ascii_lower(a, b));
+    }
+}
+
 fn compute_fp_impl<'a, I: IntoIterator<Item = &'a str> + Clone>(
     header_names: I, ua: Option<&str>, ja4: Option<&str>, already_lower: bool,
 ) -> [u8; 16] {
-    let mut buf = [0u8; FP_STACK_BUF_LEN];
-    let count_pos = FINGERPRINT_DOMAIN.len();
-    let mut pos = count_pos + 8;
-    let mut stack_ok = buf.get_mut(..count_pos).is_some_and(|slot| { slot.copy_from_slice(FINGERPRINT_DOMAIN); true });
-    let mut kept_count = 0u64;
-    for name in header_names.clone() {
+    let mut stack = [""; FP_STACK_HEADERS];
+    let mut count = 0usize;
+    let mut overflow: Option<Vec<&'a str>> = None;
+    for name in header_names {
         let ignored = if already_lower {
             is_ignored_fingerprint_header_lower(name)
         } else {
             is_ignored_fingerprint_header(name)
         };
         if ignored { continue; }
-        kept_count = kept_count.saturating_add(1);
-        if stack_ok && !push_len_prefixed_ascii_lower(&mut buf, &mut pos, name, already_lower) {
-            stack_ok = false;
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(name);
+        } else if let Some(slot) = stack.get_mut(count) {
+            *slot = name;
+            count += 1;
+        } else {
+            let mut vec = Vec::with_capacity(FP_STACK_HEADERS * 2);
+            vec.extend_from_slice(&stack);
+            vec.push(name);
+            overflow = Some(vec);
         }
     }
-    if stack_ok {
-        stack_ok = buf.get_mut(count_pos..count_pos + 8).is_some_and(|slot| { slot.copy_from_slice(&kept_count.to_le_bytes()); true })
-            && push_opt_len_prefixed(&mut buf, &mut pos, ua)
-            && push_opt_len_prefixed(&mut buf, &mut pos, ja4);
+    if let Some(mut vec) = overflow {
+        sort_header_names(&mut vec, already_lower);
+        return hash_sorted_slice(&vec, ua, ja4, already_lower);
     }
-    if stack_ok && let Some(filled) = buf.get(..pos) {
-        let digest = blake3::hash(filled);
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&digest.as_bytes()[..16]);
-        return out;
-    }
-    compute_http_fingerprint_streaming(header_names, kept_count, ua, ja4, already_lower)
+    let kept = stack.get_mut(..count).unwrap_or(&mut []);
+    sort_header_names(kept, already_lower);
+    hash_sorted_slice(kept, ua, ja4, already_lower)
 }
 
 /// Zero-allocation iterator variant of [`compute_http_fingerprint`].
@@ -202,8 +237,9 @@ pub fn compute_http_fingerprint_lower_iter<'a, I: IntoIterator<Item = &'a str> +
     compute_fp_impl(header_names, ua, ja4, true)
 }
 
-/// Computes a deterministic 128-bit HTTP client fingerprint sensitive to header name ordering
-/// (case-insensitive), User-Agent, and optional JA4 value.
+/// Computes a deterministic 128-bit HTTP client fingerprint invariant to header name ordering
+/// (eliminating Nginx/Chromium header-order drift), while remaining sensitive to the kept
+/// header set (case-insensitive), User-Agent, and optional JA4 value.
 pub fn compute_http_fingerprint(
     _method: &str,
     header_names: &[&str],
@@ -229,6 +265,11 @@ mod tests {
         assert_eq!(
             compute_http_fingerprint_iter(mixed.iter().copied(), Some("Mozilla/5.0"), Some("t13d1516h2_abc_def")),
             compute_http_fingerprint_lower_iter(lower_refs.iter().copied(), Some("Mozilla/5.0"), Some("t13d1516h2_abc_def"))
+        );
+        let reversed: Vec<&str> = mixed.iter().copied().rev().collect();
+        assert_eq!(
+            compute_http_fingerprint("GET", &mixed, Some("Mozilla/5.0"), Some("t13d1516h2_abc_def")),
+            compute_http_fingerprint("GET", &reversed, Some("Mozilla/5.0"), Some("t13d1516h2_abc_def"))
         );
     }
 }

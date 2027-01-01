@@ -314,5 +314,22 @@
       "cargo run --release --locked -p haldir-cli -- eval"
     ],
     "passes": true
+  },
+  {
+    "id": "known-limits-closure-ja4-029",
+    "category": "perimeter-hardening",
+    "description": "Closed all code-fixable known limits in v0.3.25: order-invariant HTTP session fingerprinting (haldir-http-fp-v3), pure Sans-IO native inline PQ-TLS 1.3 ClientHello JA4 parser + 22nd Kani proof, configurable SIGHUP-reloadable http.upstream_header_timeout_secs, haldir emit-bait --format robots, real LLM provider usage token accounting in RouterState and SQLite llm_call_events, forward-compatible per-record haldir report --fleet, opt-in dual-signed webhook unban delivery (enforce.webhook_send_unbans via EntryKeeper/HaldirRelease.tla), and Proxmox KVM latency profiling of evaluate_tarpit_sink and parse_tls_client_hello_ja4.",
+    "verification": [
+      "./scripts/check-agent-invariants.sh",
+      "cargo clippy --workspace --all-targets -- -D warnings",
+      "./scripts/verify-tla.sh",
+      "cargo test --quiet -p haldir-core --test ja4_client_hello --test canonical_and_policy",
+      "cargo test --quiet -p haldir-http --test native_tls_ja4_real --test upstream_timeout_real",
+      "cargo test --quiet -p haldir-enforce --test fleet_audit_and_webhook_unban_real",
+      "cargo test --quiet -p haldir-llm",
+      "bash scripts/profile-proxmox.sh --label v0325-limits",
+      "bash scripts/e2e-proxmox.sh --local-source --label v0325-e2e"
+    ],
+    "passes": true
   }
 ]

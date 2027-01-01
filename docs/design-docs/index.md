@@ -48,7 +48,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | [HaldirRelease.tla](../../formal/tla/HaldirRelease.tla) | [HaldirRelease.cfg](../../formal/tla/HaldirRelease.cfg), [HaldirReleasePf.cfg](../../formal/tla/HaldirReleasePf.cfg) | How a ban leaves the drivers: an unban is not undone by a command on its way, an entry without a time limit of its own (`pf`, Cloudflare) goes when its ban ends, a second ban in force keeps it, neither a reboot nor a reload of the host firewall loses the kernel entries, nor does a file of saved rules bring back old ones, also when shadow mode ends while the daemon runs |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (21 Harnesses)
+## 4. Kani CBMC Bounded Proofs (22 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -59,6 +59,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/classifier/kani_proofs.rs` | 2 | Classifier allowlist precedence, containment monotonicity, & IPv6 `/64` `TarpitCidr`/`DropCidr` NAT-safety |
 | `crates/haldir-core/src/classifier/peer.rs` | 1 | Peer-sync allowlist/action safety & public plaintext `http://` guard |
 | `crates/haldir-core/src/classifier/peer_mesh.rs` | 1 | Peer revocation & anti-entropy convergence safety |
+| `crates/haldir-core/src/ja4.rs` | 1 | Pure Sans-IO TLS ClientHello FoxIO JA4 parser panic-freedom, GREASE filtering & output format bounds |
 | `crates/haldir-core/src/proxy_v2.rs` | 1 | PROXY protocol v2 binary header parser bounds (zero panic/OOB) |
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
 | `crates/haldir-core/src/sentinel/kani_proofs.rs` | 1 | Sentinel verdict allowlist precedence, shadow-default, & never-`DropIp`/`DropCidr` safety |

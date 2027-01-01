@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::Router;
-use haldir_core::{ActorKey, canonical_ip};
+use haldir_core::{ActorKey, canonical_ip, parse_tls_client_hello_ja4};
 use haldir_enforce::BanVerdict;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpListener, TcpStream};
@@ -194,6 +194,13 @@ pub(crate) fn enable_keepalive(stream: &TcpStream) -> std::io::Result<()> {
     SockRef::from(stream).set_tcp_keepalive(&probes)
 }
 
+async fn peek_tls_ja4(stream: &TcpStream, leftover: &[u8]) -> Option<[u8; 36]> {
+    if !leftover.is_empty() { return parse_tls_client_hello_ja4(leftover); }
+    let mut buf = [0u8; 4096];
+    let n = stream.peek(&mut buf).await.ok()?;
+    parse_tls_client_hello_ja4(buf.get(..n)?)
+}
+
 /// A client that only begins with TLS counts as one that says nothing, until its first message is complete.
 async fn accept_tls(acceptor: &TlsAcceptor, io: PrefixedIo, seat: &Taken) -> std::io::Result<TlsStream<PrefixedIo>> {
     let hello = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
@@ -246,19 +253,19 @@ async fn handle_connection(
         }
     }
 
-    let peer_info = PeerInfo {
-        tcp_peer,
-        proxy_v2_ip,
-    };
+    let mut peer_info = PeerInfo::new(tcp_peer, proxy_v2_ip);
     let active_tls = tls_acceptor.as_ref().and_then(|slot| (**slot.load()).clone());
-    if active_tls.is_some() && leftover.is_empty() {
-        seat.go_on_within(TIME_TO_ASK, AT_ONCE);
-        if !tokio::time::timeout(opts.tls_handshake_timeout, says_something(&stream)).await.unwrap_or(false) {
-            metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
-            debug!(peer = %tcp_peer, "TLS 1.3 handshake never began");
-            return;
+    if active_tls.is_some() {
+        if leftover.is_empty() {
+            seat.go_on_within(TIME_TO_ASK, AT_ONCE);
+            if !tokio::time::timeout(opts.tls_handshake_timeout, says_something(&stream)).await.unwrap_or(false) {
+                metrics::counter!("haldir_http_tls_handshake_errors_total").increment(1);
+                debug!(peer = %tcp_peer, "TLS 1.3 handshake never began");
+                return;
+            }
+            seat.next_step();
         }
-        seat.next_step();
+        peer_info.tls_ja4 = peek_tls_ja4(&stream, &leftover).await;
     }
     let io = PrefixedIo::new(leftover, stream, opts.unread_timeout, state.fast_uploads.clone(), SendWindow::new(state.send_room.clone(), seat.place()));
     if let Some(acceptor) = active_tls {

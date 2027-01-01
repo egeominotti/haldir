@@ -1,14 +1,14 @@
-use haldir_core::{LlmTier, PassiveOnlySanitizer, SafeDeceptionPayload, VfsDelta};
+use haldir_core::{LlmTier, PassiveOnlySanitizer, VfsDelta};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use tracing::{debug, warn};
 
 use crate::prompt::ChatMessage;
 
 use super::types::{
-    CallFailure, ChatCompletionRequest, ChatCompletionResponse, RawHttpSimResponse,
-    RawShellSimResponse, ResponseFormat,
+    CallFailure, ChatCompletionReply, ChatCompletionRequest, ChatCompletionResponse, ChatUsage,
+    RawHttpSimResponse, RawShellSimResponse, ResponseFormat,
 };
-use super::{LlmError, ShellSimResponse, TierBackend};
+use super::{HttpSimResponse, LlmError, ShellSimResponse, TierBackend};
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
 const ERROR_PREVIEW_CHARS: usize = 256;
@@ -20,7 +20,7 @@ pub(super) async fn execute_chat_request(
     messages: &[ChatMessage],
     max_output_tokens: u32,
     max_response_bytes: usize,
-) -> Result<String, LlmError> {
+) -> Result<ChatCompletionReply, LlmError> {
     let guard = backend
         .breaker
         .acquire()
@@ -126,28 +126,23 @@ pub(super) async fn execute_chat_request(
         }
     };
 
-    let Some(content) = envelope
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|choice| choice.message.content)
-    else {
+    let tokens_used = envelope.usage.as_ref().and_then(ChatUsage::resolved_tokens);
+    let Some(content) = envelope.choices.into_iter().next().and_then(|c| c.message.content) else {
         guard.record_failure();
-        return Err(LlmError::InvalidResponse(
-            "chat completion missing choices[0].message.content".to_owned(),
-        ));
+        return Err(LlmError::InvalidResponse("chat completion missing choices[0].message.content".to_owned()));
     };
 
     // Valid HTTP 200 envelope received; downstream schema or sanitizer rejections must not
     // trip the availability circuit breaker.
     guard.record_success();
-    debug!(?tier, bytes = raw_bytes.len(), "LLM completion received");
-    Ok(content)
+    debug!(?tier, bytes = raw_bytes.len(), tokens_used, "LLM completion received");
+    Ok(ChatCompletionReply { content, tokens_used })
 }
 
 pub(super) fn parse_and_sanitize_shell_response(
     raw_content: &str,
     allowed_origin: &str,
+    tokens_used: Option<u32>,
 ) -> Result<ShellSimResponse, LlmError> {
     let parsed: RawShellSimResponse = serde_json::from_str(raw_content)
         .map_err(|err| LlmError::InvalidResponse(format!("invalid shell JSON payload: {err}")))?;
@@ -188,16 +183,21 @@ pub(super) fn parse_and_sanitize_shell_response(
         stderr,
         exit_code: parsed.exit_code,
         vfs_deltas: sanitized_deltas,
+        tokens_used,
     })
 }
 
 pub(super) fn parse_and_sanitize_http_response(
     raw_content: &str,
     allowed_origin: &str,
-) -> Result<SafeDeceptionPayload, LlmError> {
+    tokens_used: Option<u32>,
+) -> Result<HttpSimResponse, LlmError> {
     let parsed: RawHttpSimResponse = serde_json::from_str(raw_content)
         .map_err(|err| LlmError::InvalidResponse(format!("invalid HTTP JSON payload: {err}")))?;
-    Ok(PassiveOnlySanitizer::sanitize(&parsed.body, allowed_origin)?)
+    Ok(HttpSimResponse {
+        payload: PassiveOnlySanitizer::sanitize(&parsed.body, allowed_origin)?,
+        tokens_used,
+    })
 }
 
 async fn read_bounded_body(

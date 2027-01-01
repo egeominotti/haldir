@@ -34,6 +34,16 @@ pub struct ShellSimResponse {
     pub stderr: SafeDeceptionPayload,
     pub exit_code: i32,
     pub vfs_deltas: Vec<VfsDelta>,
+    /// Actual tokens reported by the provider `usage` envelope, if present and > 0.
+    pub tokens_used: Option<u32>,
+}
+
+/// Sanitized HTTP simulation response returned by [`DeceptionLlm::simulate_http`](super::DeceptionLlm::simulate_http).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HttpSimResponse {
+    pub payload: SafeDeceptionPayload,
+    /// Actual tokens reported by the provider `usage` envelope, if present and > 0.
+    pub tokens_used: Option<u32>,
 }
 
 /// Errors produced by [`OpenAiCompatLlm`](super::OpenAiCompatLlm) or any [`DeceptionLlm`](super::DeceptionLlm) implementation.
@@ -87,6 +97,41 @@ pub(super) struct ResponseFormat<'a> {
 #[derive(Deserialize)]
 pub(super) struct ChatCompletionResponse {
     pub(super) choices: Vec<ChatChoice>,
+    #[serde(default)]
+    pub(super) usage: Option<ChatUsage>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ChatUsage {
+    #[serde(default)]
+    pub(super) total_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) prompt_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) input_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) output_tokens: Option<u32>,
+}
+
+impl ChatUsage {
+    pub(super) fn resolved_tokens(&self) -> Option<u32> {
+        let sum_pair = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)).filter(|&t| t > 0),
+            (Some(x), None) | (None, Some(x)) => Some(x).filter(|&t| t > 0),
+            (None, None) => None,
+        };
+        self.total_tokens
+            .filter(|&t| t > 0)
+            .or_else(|| sum_pair(self.prompt_tokens, self.completion_tokens))
+            .or_else(|| sum_pair(self.input_tokens, self.output_tokens))
+    }
+}
+
+pub(super) struct ChatCompletionReply {
+    pub(super) content: String,
+    pub(super) tokens_used: Option<u32>,
 }
 
 #[derive(Deserialize)]

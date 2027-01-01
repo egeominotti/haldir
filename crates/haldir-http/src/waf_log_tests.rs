@@ -102,7 +102,7 @@ fn a_detection_that_contains_the_client_is_never_held_back() {
     let (log, (client_ip, _, _)) = (WafDetectionLog::default(), key(1));
     let ctx = RequestContext {
         client_ip, client_ip_resolved_from_header: true, effective_peer_trusted: true, trusted_peer: true,
-        actor_key: haldir_core::ActorKey::Ip(client_ip), fingerprint: None, method: "GET",
+        actor_key: haldir_core::ActorKey::Ip(client_ip), fingerprint: None, tls_ja4: None, method: "GET",
     };
     for mode in [WafMode::Tarpit, WafMode::Block] {
         for _ in 0..3 { log.record(&ctx, "/a", hit("/a", "a").finding, mode, false); }

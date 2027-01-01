@@ -30,7 +30,7 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     }
 
     let mut remote_events: Vec<AuditRecord> = Vec::new();
-    let (mut peers_included, mut missing) = (0usize, Vec::new());
+    let (mut peers_included, mut skipped_total, mut missing) = (0usize, 0usize, Vec::new());
     if !cfg.enforce.peer_urls.is_empty() {
         let secrets = load_secrets_for_config(&config_with_resolved_database(&cfg_path, &cfg))?;
         if let Some(client) = build_peer_mesh_client_for_config(&cfg, &secrets)? {
@@ -38,6 +38,15 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
                 match client.fetch_audit(&peer_url).await {
                     Ok(resp) => {
                         peers_included += 1;
+                        if resp.skipped_events > 0 {
+                            skipped_total += resp.skipped_events;
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "warning: skipped {} newer-schema audit record(s) from mesh peer {}",
+                                resp.skipped_events,
+                                resp.origin_node_id
+                            );
+                        }
                         let tag = format!("[peer:{}] ", resp.origin_node_id);
                         for mut ev in resp.events {
                             if !ev.reason.starts_with("[peer:") {
@@ -65,7 +74,12 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     } else {
         format!(", {} of {} did not answer: {}", missing.len(), missing.len() + peers_included, missing.join(", "))
     };
-    let label = format!("{} (+{peers_included} mesh peer(s){absent})", db_path.display());
+    let skipped = if skipped_total == 0 {
+        String::new()
+    } else {
+        format!(", {skipped_total} newer-schema event(s) skipped")
+    };
+    let label = format!("{} (+{peers_included} mesh peer(s){absent}{skipped})", db_path.display());
     let deduped_remote = dedup_remote_audits(remote_events);
     let report =
         build_forensic_report_with_extra_audits(&store, &label, &opts, now_ms, deduped_remote);

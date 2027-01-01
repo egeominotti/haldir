@@ -69,7 +69,7 @@ fn check_routes() -> Router<HttpState> {
 async fn handle_forward_auth_check(
     State(state): State<HttpState>, peer_ext: Option<Extension<PeerInfo>>, method: Method, uri: Uri, headers: HeaderMap,
 ) -> Response {
-    let peer = peer_ext.map(|ext| ext.0).unwrap_or(PeerInfo { tcp_peer: IpAddr::V4(Ipv4Addr::UNSPECIFIED), proxy_v2_ip: None });
+    let peer = peer_ext.map(|ext| ext.0).unwrap_or(PeerInfo::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None));
     handle_check_sync(&state, peer, &method, &uri, &headers)
 }
 
@@ -127,7 +127,7 @@ fn evaluate_check(
     // Hot path: lock-free BanTable check first (zero SQLite writes, zero BLAKE3 when no session rules).
     match state.ban_table.check_ip_or_session_lazy(
         ctx.client_ip, use_session,
-        || compute_http_fingerprint_lazy(ctx.effective_peer_trusted, "", headers),
+        || compute_http_fingerprint_lazy(ctx.effective_peer_trusted, ctx.tls_ja4.as_ref(), "", headers),
         || extract_all_credential_hashes(headers), now_ms,
     ) {
         BanVerdict::Drop => {

@@ -257,7 +257,12 @@ impl SessionShell {
             result,
             Err(LlmError::InputTooLarge { .. } | LlmError::CircuitOpen { tier: LlmTier::Tier1Local })
         );
-        guard.release_now(if unsent { 0 } else { state.estimated_llm_tokens });
+        let settled_tokens = match &result {
+            Ok(resp) => resp.tokens_used.filter(|&t| t > 0).unwrap_or(state.estimated_llm_tokens),
+            Err(_) if unsent => 0,
+            Err(_) => state.estimated_llm_tokens,
+        };
+        guard.release_now(settled_tokens);
 
         match result {
             Ok(resp) => {
@@ -269,7 +274,7 @@ impl SessionShell {
                 metrics::counter!("haldir_llm_calls_total", "surface" => "ssh", "tier" => tier_label).increment(1);
                 if let Some(st) = state.store.as_ref() {
                     let _ = st.record_llm_call_async(
-                        now_unix_ms(), "ssh", tier_label, state.estimated_llm_tokens,
+                        now_unix_ms(), "ssh", tier_label, settled_tokens,
                     ).await;
                 }
                 let mut applied = false;

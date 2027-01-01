@@ -5,7 +5,9 @@ use crate::actor::canonical_net;
 use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
 use super::ConfigError;
-use super::surfaces_validate::{addrs_conflict, validate_tls_pair, validate_unix_socket_path};
+use super::surfaces_validate::{
+    addrs_conflict, validate_tls_pair, validate_unix_socket_path, validate_upstream_header_timeout,
+};
 
 /// Reads networks in the form in which addresses are compared with them, without IPv4-mapped ones.
 fn canonical_nets<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<IpNet>, D::Error> {
@@ -43,6 +45,7 @@ pub struct HttpConfig {
     pub tarpit_permits: usize,
     pub tarpit_max_body_bytes: usize,
     pub tarpit_idle_timeout_secs: u64,
+    pub upstream_header_timeout_secs: u64,
     pub inject_web_canaries: bool,
     pub inject_json_canaries: bool,
     pub bait_path_prefix: Option<String>,
@@ -86,6 +89,7 @@ impl Default for HttpConfig {
             tarpit_permits: 256,
             tarpit_max_body_bytes: 32_768,
             tarpit_idle_timeout_secs: 30,
+            upstream_header_timeout_secs: 15,
             inject_web_canaries: false,
             inject_json_canaries: false,
             bait_path_prefix: None,
@@ -215,6 +219,7 @@ impl HttpConfig {
                 reason: "must be > 0",
             });
         }
+        validate_upstream_header_timeout(self.upstream_header_timeout_secs)?;
         if let Some(prefix) = &self.bait_path_prefix {
             let trimmed = prefix.trim();
             if trimmed.is_empty()

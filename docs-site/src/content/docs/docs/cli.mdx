@@ -45,10 +45,10 @@ The single `haldir` binary handles initialization, daemon execution, validation,
 | `haldir status` | `--config <path>`, `--json` | Concise one-shot summary of daemon health and version, Landlock, active bans (`active_bans_source` is `live_daemon`, `sqlite`, or `unknown`), outbox, and XDP/H3/WS/LLM telemetry. `version` is the version of the running daemon (`haldir_build_info` in `/metrics`), or `unknown` if it is stopped or older than this field; `command_version` is that of the command. After an update they differ until the daemon is restarted |
 | `haldir reload` | `--config <path>`, `--pid <pid>`, `--json` | Pre-validate `haldir.toml`, send zero-downtime `SIGHUP` to the running daemon and wait for the result. Fails if the daemon refuses the configuration (`journalctl -u haldir` has the reason), and if the result stays unknown for 15 seconds. It is read from `/metrics` at `http.admin_listen_addr`, so it is always unknown with `observability.metrics_enabled = false`. `restart_required` is the number of changed settings that wait for a restart |
 | `haldir test-alert` | `--config <path>` | Send a synthetic connectivity test to the configured Slack/Discord/OCSF webhook |
-| `haldir emit-bait` | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails`, `--config <path>`, `--output <path>` | Generate a passive AI-agent canary bait snippet for any backend stack or proxy |
+| `haldir emit-bait` | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails\|robots`, `--config <path>`, `--output <path>` | Generate a passive AI-agent canary bait snippet (or `robots.txt` `Disallow:` prefix directive) for any backend stack or proxy |
 | `haldir emit-wp-plugin` | `--config <path>`, `--output <path>` | Shorthand alias for `haldir emit-bait --format wordpress` (`haldir-canary-comment.php`) |
 | `haldir top` | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` | Live screen with one row for each attacker, one frame for scripts (`--once`), or a demo without any LLM (`--demo`) |
-| `haldir report` | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--output` | Generate per-attacker kill-chain and SOC ROI report (add `--fleet` to merge authenticated peer audit streams for cross-server `CRITICAL` campaign correlation; a peer that does not answer is named on stderr and in the report, whose exit code stays 0) |
+| `haldir report` | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--output` | Generate per-attacker kill-chain and SOC ROI report (add `--fleet` to merge authenticated peer audit streams for cross-server `CRITICAL` campaign correlation; unreachable peers and skipped newer-schema records are reported on stderr and in the report source header while keeping exit code 0) |
 | `haldir sim` | `--seeds <n>`, `--ticks <n>`, `--seed 1`, `--mode standalone\|inline` | Run deterministic fault-injected simulation testing (DST). Fails, among others, if a ban or a revoked credential is lost, also when the simulated node is stopped or killed and starts again |
 | `haldir eval` | `--seed 1` | Run deterministic Honeyval adversarial deception benchmark |
 
@@ -106,7 +106,8 @@ haldir sandbox --ro /var/www/html --rw /var/www/html/wp-content/uploads --rw /tm
 # Test configured Slack, Discord, or OCSF alert sink (supports *_env and alert_auth_header_env)
 haldir test-alert --config /etc/haldir/haldir.toml
 
-# Emit passive HTML/header canary bait for ANY backend stack (13 formats: html, nginx, caddy, wordpress, laravel, express, nextjs, fastapi, django, go, spring, aspnet, rails)
+# Emit passive HTML/header canary bait or robots.txt Disallow prefix (14 formats: html, nginx, caddy, wordpress, laravel, express, nextjs, fastapi, django, go, spring, aspnet, rails, robots)
+haldir emit-bait --format robots --config /etc/haldir/haldir.toml
 haldir emit-bait --format express --config /etc/haldir/haldir.toml
 # nginx: include the file in the location that has proxy_pass, and repeat outer proxy_set_header/add_header lines there
 haldir emit-bait --format nginx --config /etc/haldir/haldir.toml --output /etc/nginx/snippets/haldir-bait.conf

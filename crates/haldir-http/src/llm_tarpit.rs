@@ -94,11 +94,15 @@ pub(crate) async fn maybe_generate_llm_http_body(
 
     let result = llm.simulate_http(req).await;
     // Even if the call was refused before it was sent: the turn depth above is derived from these
-    // tokens, and with it the move to tier 2.
-    guard.release_now(DEFAULT_ESTIMATED_HTTP_LLM_TOKENS);
+    // tokens, and with it the move to tier 2. When the provider reports real `usage`, settle it.
+    let settled_tokens = match &result {
+        Ok(resp) => resp.tokens_used.filter(|&t| t > 0).unwrap_or(DEFAULT_ESTIMATED_HTTP_LLM_TOKENS),
+        Err(_) => DEFAULT_ESTIMATED_HTTP_LLM_TOKENS,
+    };
+    guard.release_now(settled_tokens);
 
     match result {
-        Ok(safe) => {
+        Ok(resp) => {
             let tier_label = match tier {
                 LlmTier::Tier1Local => "tier1",
                 LlmTier::Tier2Deep => "tier2",
@@ -116,7 +120,7 @@ pub(crate) async fn maybe_generate_llm_http_body(
                         now_unix_ms(),
                         "http",
                         tier_label,
-                        DEFAULT_ESTIMATED_HTTP_LLM_TOKENS,
+                        settled_tokens,
                     )
                     .await;
             }
@@ -125,7 +129,7 @@ pub(crate) async fn maybe_generate_llm_http_body(
             } else {
                 "text/html; charset=utf-8"
             };
-            Some((safe.as_str().to_owned(), content_type))
+            Some((resp.payload.as_str().to_owned(), content_type))
         }
         Err(err) => {
             debug!(error = %err, path, "HTTP deception LLM failed; falling back to Zero-LLM maze");

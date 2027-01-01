@@ -172,6 +172,7 @@ async fn test_real_openai_compat_shell_delta_parsing() {
     assert_eq!(resp.stdout.as_str(), "created artifact\n");
     assert_eq!(resp.stderr.as_str(), "");
     assert_eq!(resp.exit_code, 0);
+    assert_eq!(resp.tokens_used, Some(66));
     assert_eq!(
         resp.vfs_deltas,
         vec![
@@ -223,7 +224,7 @@ async fn test_real_openai_compat_http_response_sanitized() {
     let endpoint = spawn_server(state).await;
     let client = OpenAiCompatLlm::new(base_config(endpoint)).expect("build client");
 
-    let payload = client
+    let resp = client
         .simulate_http(HttpSimRequest {
             tier: LlmTier::Tier1Local,
             session_id: "sess-http-1".to_owned(),
@@ -237,9 +238,58 @@ async fn test_real_openai_compat_http_response_sanitized() {
         .expect("simulate_http should succeed");
 
     assert_eq!(
-        payload.as_str(),
+        resp.payload.as_str(),
         r#"{"ok":true,"next":"http://127.0.0.1:8080/api/v2/audit"}"#
     );
+    assert_eq!(resp.tokens_used, Some(66));
+}
+
+#[tokio::test]
+async fn test_real_openai_compat_usage_token_variants_and_omission() {
+    let usage_override: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let u = Arc::clone(&usage_override);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let u = Arc::clone(&u);
+            async move {
+                let mut body = json!({
+                    "id": "chatcmpl-usage",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": r#"{"body":"ok"}"# }
+                    }]
+                });
+                if let Some(usage) = u.lock().await.clone() {
+                    body["usage"] = usage;
+                }
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+    let client = OpenAiCompatLlm::new(base_config(format!("http://{addr}"))).expect("client");
+    let mk_req = || HttpSimRequest {
+        tier: LlmTier::Tier1Local,
+        session_id: "sess-usage".to_owned(),
+        method: "GET".to_owned(),
+        path: "/probe".to_owned(),
+        headers: Vec::new(),
+        body_snippet: String::new(),
+        allowed_origin: "http://127.0.0.1:8080".to_owned(),
+    };
+
+    *usage_override.lock().await = Some(json!({ "prompt_tokens": 30, "completion_tokens": 19 }));
+    assert_eq!(client.simulate_http(mk_req()).await.expect("p+c").tokens_used, Some(49));
+
+    *usage_override.lock().await = Some(json!({ "input_tokens": 110, "output_tokens": 45 }));
+    assert_eq!(client.simulate_http(mk_req()).await.expect("i+o").tokens_used, Some(155));
+
+    *usage_override.lock().await = None;
+    assert_eq!(client.simulate_http(mk_req()).await.expect("none").tokens_used, None);
+    srv.abort();
 }
 
 #[tokio::test]

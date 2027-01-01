@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use haldir_core::{LlmTier, SafeDeceptionPayload};
+use haldir_core::LlmTier;
 use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
 
@@ -14,7 +14,7 @@ mod transport;
 mod types;
 
 pub use config::{LlmBackendConfig, TierEndpointConfig};
-pub use types::{HttpSimRequest, LlmError, ShellSimRequest, ShellSimResponse};
+pub use types::{HttpSimRequest, HttpSimResponse, LlmError, ShellSimRequest, ShellSimResponse};
 
 use config::build_tier_backend;
 use transport::{
@@ -37,7 +37,7 @@ pub trait DeceptionLlm: Send + Sync {
     fn simulate_http(
         &self,
         req: HttpSimRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<SafeDeceptionPayload, LlmError>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<HttpSimResponse, LlmError>> + Send + '_>>;
 }
 
 pub(super) struct TierBackend {
@@ -164,7 +164,7 @@ impl DeceptionLlm for OpenAiCompatLlm {
             let allowed_origin = req.allowed_origin.clone();
             let messages = build_shell_messages(&req, self.max_input_bytes)?;
             let backend = self.backend_for(tier)?;
-            let content = execute_chat_request(
+            let reply = execute_chat_request(
                 &self.client,
                 backend,
                 tier,
@@ -173,20 +173,20 @@ impl DeceptionLlm for OpenAiCompatLlm {
                 self.max_response_bytes,
             )
             .await?;
-            parse_and_sanitize_shell_response(&content, &allowed_origin)
+            parse_and_sanitize_shell_response(&reply.content, &allowed_origin, reply.tokens_used)
         })
     }
 
     fn simulate_http(
         &self,
         req: HttpSimRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<SafeDeceptionPayload, LlmError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<HttpSimResponse, LlmError>> + Send + '_>> {
         Box::pin(async move {
             let tier = req.tier;
             let allowed_origin = req.allowed_origin.clone();
             let messages = build_http_messages(&req, self.max_input_bytes)?;
             let backend = self.backend_for(tier)?;
-            let content = execute_chat_request(
+            let reply = execute_chat_request(
                 &self.client,
                 backend,
                 tier,
@@ -195,7 +195,7 @@ impl DeceptionLlm for OpenAiCompatLlm {
                 self.max_response_bytes,
             )
             .await?;
-            parse_and_sanitize_http_response(&content, &allowed_origin)
+            parse_and_sanitize_http_response(&reply.content, &allowed_origin, reply.tokens_used)
         })
     }
 }

@@ -2,6 +2,18 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Known Limits Closure, Native TLS JA4 & `tarpit_sink` Proxmox Profile (`v0.3.25`)
+
+Closed every documented code-fixable known limit in one release and verified across both 4-pillar Proxmox KVM profiling (`VM 906`, purged) and the full 19-domain Debian 13 Linux `6.12.118` E2E torture matrix + live 6-feature E2E (`VM 907`, purged):
+
+- **Order-invariant HTTP session fingerprinting (`crates/haldir-core/src/actor_fp.rs`):** Domain bumped to `haldir-http-fp-v3`; filtered header names sorted on a zero-allocation `[&str; 64]` stack array (`Vec<&str>` overflow fallback `> 64`), eliminating Chromium 3-header-order session drift behind Nginx at **`342.4 ns/op`** (`0` allocs).
+- **Native inline PQ-TLS 1.3 ClientHello JA4 extraction (`crates/haldir-core/src/ja4.rs`, `crates/haldir-http/src/{conn.rs,state.rs,context/mod.rs,tarpit_sink.rs}`):** Pure Sans-IO FoxIO JA4 parser (`137.3 ns/op`, `0` allocs, zero `unsafe`, **22nd Kani CBMC proof**) peeking up to `4 KiB` via `MSG_PEEK` pre-`rustls` handshake and propagating `tls_ja4: Option<[u8; 36]>` into `PeerInfo`, `RequestContext`, `compute_http_fingerprint`, `tarpit_sink`, and Sentinel.
+- **Configurable `http.upstream_header_timeout_secs` (`1..=600`, default `15`, SIGHUP-reloadable) & `haldir emit-bait --format robots` (14th format, emits only `Disallow: <stealth_prefix>/`, never leaks the token).**
+- **Real LLM provider token usage accounting (`crates/haldir-llm`, `haldir-http/src/llm_tarpit.rs`, `haldir-ssh/src/shell.rs`):** Deserializes `usage` (`total_tokens`, `prompt+completion`, Anthropic `input+output`), settles actual tokens into `RouterState::release` (with estimate fallback), and records real counts in SQLite `llm_call_events`.
+- **Forward-compatible `haldir report --fleet` (`crates/haldir-enforce/src/sinks/peer_client.rs`, `crates/haldir-cli/src/report/fleet.rs`):** Per-record decoding preserves readable events and reports `skipped_events` instead of dropping newer peers.
+- **Opt-in signed webhook unban delivery (`enforce.webhook_send_unbans = false` default, `crates/haldir-enforce/src/webhook_release.rs`, `"webhook"` in `ENTRY_DRIVERS`):** Dual-signed (`HMAC-SHA256` + `ML-DSA-65`) unban delivery via `OutboxWorker`/`ReleaseDesk` (`HaldirRelease.tla`).
+- **Proxmox KVM verification (`VM 906` + `VM 907`, both purged cleanly):** `D01..D19` **`32/32` PASS**, live 6-feature E2E **6/6 PASS**, Linux `haldir-http --lib` **`158/158` PASS**, `haldir-decoy/services_hold_real` **`17/17` PASS**, `tarpit_sink_stealth` **`3.73 µs/op`**, `tarpit_sink_tetris` **`8.01 µs/op`**, `ja4_client_hello` **`137.3 ns/op`**, TLA+ `everystate` PASS, DST 200 seeds `0` violations, Honeyval `0.0000` benign FP, 8/8 agent invariants (`714` files `<= 300` lines).
+
 ## Zero-Logic-Change Inline Proxy, `/_haldir/check` & WAF SIMD Pass (`v0.3.24`)
 
 Deep live Proxmox KVM profiling on `v0.3.23` (`VM 906`, 16-vCPU `--cpu host --balloon 0`, ASLR off, pinned cores `0-1`, `shadow_mode = false`, WAF + Exploit Traps + Web Canaries + `wp_users_decoy` + Landlock `ABI::V5`) identified remaining clean-request overhead in inline upstream URL re-parsing (`url::ParseOptions::parse` `4.94%`), `reqwest::Response::from` double-wrapping, eager BLAKE3 session fingerprinting (`compute_http_fingerprint_lazy` `2.17%`), `wp_users_decoy` query normalization (`normalize_path_cow` `1.02%` + 4 allocs/req), per-request Prometheus registry counter hashing (`1.26%`), `Connection` header splitting, redundant WAF/anomaly/secret-file scans, and uncached SQLite outbox statements.

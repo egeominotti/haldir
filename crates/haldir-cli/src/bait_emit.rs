@@ -42,11 +42,13 @@ pub enum BaitFormat {
     Aspnet,
     /// Ruby on Rails Rack middleware.
     Rails,
+    /// `robots.txt` `Disallow` directive for the node-derived stealth bait prefix.
+    Robots,
 }
 
 impl BaitFormat {
     /// All supported universal backend formats.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Html,
         Self::Nginx,
         Self::Caddy,
@@ -60,6 +62,7 @@ impl BaitFormat {
         Self::Spring,
         Self::Aspnet,
         Self::Rails,
+        Self::Robots,
     ];
 }
 
@@ -83,6 +86,15 @@ impl BaitText {
     }
 
     pub fn link_header(&self) -> String { format_stealth_link_header(self.rel, &self.path) }
+
+    /// Node-derived stealth prefix without the trailing canary token segment.
+    pub fn prefix(&self) -> &str {
+        self.path
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or(DEFAULT_STEALTH_PREFIX)
+    }
 }
 
 /// Renders a strictly passive, zero-dependency canary bait snippet for `format` using `token`
@@ -242,6 +254,14 @@ end\n\
 # Optional passive HTML comment for app/views/layouts/application.html.erb:\n\
 # {comment}\n"
         ),
+        BaitFormat::Robots => {
+            let prefix = bait.prefix();
+            format!(
+                "# Add inside EVERY `User-agent:` group of your /robots.txt so compliant crawlers\n\
+# (Googlebot, Bingbot, etc.) never follow the passive canary bait path.\n\
+Disallow: {prefix}/\n"
+            )
+        }
     }
 }
 

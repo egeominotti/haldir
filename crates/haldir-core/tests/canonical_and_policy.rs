@@ -279,8 +279,9 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
         compute_http_fingerprint("POST", &many_upper_refs, Some("ua"), Some("ja4")),
     );
 
-    // Fingerprint is stable across HTTP methods (GET -> POST) to prevent NAT-safe session bypass,
-    // while remaining sensitive to header order (case-insensitive), User-Agent, and JA4.
+    // Fingerprint is stable across HTTP methods (GET -> POST) and wire header-order permutations
+    // (preventing Nginx/Chromium header-order drift), while remaining sensitive to the kept header
+    // set (case-insensitive), User-Agent, and JA4.
     let fp_a = compute_http_fingerprint("GET", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
     let fp_post = compute_http_fingerprint("POST", &["Host", "User-Agent"], Some("bot/1"), Some("ja4a"));
     let fp_post_json = compute_http_fingerprint(
@@ -400,7 +401,7 @@ fn test_resolve_client_ip_ignores_spoofed_xff_from_untrusted_peer() {
     assert_eq!(fp_a, fp_volatile_auth_nav);
     assert_eq!(fp_a, fp_volatile_all);
     assert_eq!(fp_long_header, fp_long_header_lower);
-    assert_ne!(fp_a, fp_b);
+    assert_eq!(fp_a, fp_b);
     assert_ne!(fp_a, fp_extra_client_hdr);
     assert_ne!(fp_a, fp_diff_ua);
     assert_ne!(fp_a, fp_diff_ja4);

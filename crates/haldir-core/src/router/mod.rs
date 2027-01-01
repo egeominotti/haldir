@@ -171,8 +171,9 @@ impl RouterState {
         (LlmTier::Tier0Deterministic, None)
     }
 
-    /// Releases a previously issued reservation and settles `actual_tokens` in its place. For a call
-    /// that was sent, the HTTP and SSH surfaces pass their fixed estimate, not the reported usage.
+    /// Releases a previously issued reservation and settles `actual_tokens` in its place. HTTP and
+    /// SSH callers pass real provider-reported `usage` tokens when available, falling back to their
+    /// estimate if omitted.
     ///
     /// Calling `release` with an unknown or already-released [`ReservationId`] is a safe no-op.
     /// Settled and reserved token counters are tracked separately in saturating `u64` math so

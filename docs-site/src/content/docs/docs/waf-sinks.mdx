@@ -296,6 +296,7 @@ alert_format = "ocsf"                                  # "slack" | "discord" | "
 webhook_url = "https://siem.example.com/haldir/webhook"
 webhook_secret_env = "HALDIR_WEBHOOK_SECRET"
 webhook_timeout_ms = 3000
+webhook_send_unbans = false                             # set true to deliver dual-signed {"event":"unban",...} on haldir unban
 outbox_max_attempts = 10
 outbox_initial_backoff_ms = 500
 outbox_max_backoff_ms = 60000

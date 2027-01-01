@@ -50,6 +50,11 @@ pub type MetricsRenderer = Arc<dyn Fn() -> String + Send + Sync>;
 pub struct PeerInfo {
     pub tcp_peer: IpAddr,
     pub proxy_v2_ip: Option<IpAddr>,
+    pub tls_ja4: Option<[u8; 36]>,
+}
+
+impl PeerInfo {
+    pub const fn new(tcp_peer: IpAddr, proxy_v2_ip: Option<IpAddr>) -> Self { Self { tcp_peer, proxy_v2_ip, tls_ja4: None } }
 }
 
 /// Errors produced while validating, binding, or running [`HaldirHttpServer`](crate::HaldirHttpServer).
@@ -241,7 +246,7 @@ pub(crate) struct RequestContext {
     pub(crate) trusted_peer: bool,
     pub(crate) actor_key: ActorKey,
     pub(crate) fingerprint: Option<[u8; 16]>,
-    /// Method of the visitor's request, reduced to a fixed set of names for the logs.
+    pub(crate) tls_ja4: Option<[u8; 36]>,
     pub(crate) method: &'static str,
 }
 
@@ -260,40 +265,22 @@ pub(crate) struct CachedWebBait {
 }
 
 impl CachedWebBait {
-    pub(crate) fn new(
-        node_secret: &[u8; 32],
-        canary_engine: &CanaryEngine,
-        http_cfg: &HttpConfig,
-    ) -> Self {
+    pub(crate) fn new(node_secret: &[u8; 32], canary_engine: &CanaryEngine, http_cfg: &HttpConfig) -> Self {
         let canary_id = deterministic_canary_id(node_secret, "discovery-bait", "web-bait");
-        let token = canary_engine.mint_stateless(
-            CanaryKind::SemanticNonce,
-            canary_id,
-            DEFAULT_HTTP_SEMANTIC_SCOPE,
-        );
+        let token = canary_engine.mint_stateless(CanaryKind::SemanticNonce, canary_id, DEFAULT_HTTP_SEMANTIC_SCOPE);
         let api_key_id = deterministic_canary_id(node_secret, "discovery-bait", "json-ld-api-key");
-        let json_ld_api_key = canary_engine.mint_stateless(
-            CanaryKind::ApiKey,
-            api_key_id,
-            DEFAULT_HTTP_API_KEY_SCOPE,
-        );
-        let bait_prefix =
-            derive_stealth_bait_prefix(node_secret, http_cfg.bait_path_prefix.as_deref());
+        let json_ld_api_key = canary_engine.mint_stateless(CanaryKind::ApiKey, api_key_id, DEFAULT_HTTP_API_KEY_SCOPE);
+        let bait_prefix = derive_stealth_bait_prefix(node_secret, http_cfg.bait_path_prefix.as_deref());
         let audit_path = format_stealth_bait_path(&bait_prefix, &token);
         let raw_comment = format_stealth_html_comment(node_secret, &token, &audit_path);
         let html_comment = PassiveOnlySanitizer::sanitize(&raw_comment, &http_cfg.allowed_origin)
             .map(|safe| safe.as_str().to_owned())
             .unwrap_or_default();
-        let link_header = format_stealth_link_header(stealth_link_rel(node_secret), &audit_path);
+        let link_rel = stealth_link_rel(node_secret);
+        let link_header = format_stealth_link_header(link_rel, &audit_path);
         Self {
-            bait_prefix,
-            audit_path,
-            html_comment,
-            json_ld_api_key,
-            link_header,
-            link_rel: stealth_link_rel(node_secret),
-            allowed_origin: http_cfg.allowed_origin.clone(),
-            poly_cache: Arc::new(BaitCache::new()),
+            bait_prefix, audit_path, html_comment, json_ld_api_key, link_header, link_rel,
+            allowed_origin: http_cfg.allowed_origin.clone(), poly_cache: Arc::new(BaitCache::new()),
         }
     }
 }

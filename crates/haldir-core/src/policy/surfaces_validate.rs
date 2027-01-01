@@ -49,6 +49,16 @@ pub(super) fn addrs_conflict(a: &str, b: &str) -> bool {
     }
 }
 
+pub(super) fn validate_upstream_header_timeout(secs: u64) -> Result<(), ConfigError> {
+    if !(1..=600).contains(&secs) {
+        return Err(ConfigError::InvalidValue {
+            field: "http.upstream_header_timeout_secs",
+            reason: "must be within 1..=600 seconds",
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_unix_socket_path(raw: Option<&str>) -> Result<(), ConfigError> {
     let Some(path) = raw else { return Ok(()); };
     let trimmed = path.trim();

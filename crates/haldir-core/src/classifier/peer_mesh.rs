@@ -79,6 +79,9 @@ pub struct PeerAuditResponse {
     pub origin_node_id: String,
     pub generated_at_ms: u64,
     pub events: Vec<AuditRecord>,
+    /// Records skipped by a forward-compatible reader (e.g. unknown future variants); never serialized.
+    #[serde(skip)]
+    pub skipped_events: usize,
 }
 
 /// Normalizes an X.509 certificate serial hex byte slice into a zero-allocation stack buffer
@@ -214,14 +217,10 @@ fn canonicalize_cidr_net(cidr: IpNet) -> IpNet {
 
 fn parse_hex_32(input: &str) -> Option<[u8; 32]> {
     let bytes = input.trim().as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
+    if bytes.len() != 64 { return None; }
     let mut out = [0u8; 32];
     for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(*bytes.get(idx * 2)?)?;
-        let lo = hex_nibble(*bytes.get(idx * 2 + 1)?)?;
-        *slot = (hi << 4) | lo;
+        *slot = (hex_nibble(*bytes.get(idx * 2)?)? << 4) | hex_nibble(*bytes.get(idx * 2 + 1)?)?;
     }
     Some(out)
 }
