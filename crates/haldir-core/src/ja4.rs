@@ -279,10 +279,9 @@ mod kani_proofs {
     use crate::actor::validate_ja4_trusted;
 
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(40)]
     fn verify_ja4_client_hello_parser_never_panics_and_validates() {
-        let mut raw = [0u8; 56];
-        for slot in &mut raw { *slot = kani::any(); }
+        let raw: [u8; 64] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= raw.len());
         if let Some(parsed) = parse_client_hello_fields(&raw[..len]) {

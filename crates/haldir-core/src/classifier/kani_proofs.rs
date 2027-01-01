@@ -77,7 +77,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             max_connections_per_ip: 64,
             tarpit_permits: 1,
             tarpit_max_body_bytes: 1,
-            tarpit_idle_timeout_secs: 1,
+            tarpit_idle_timeout_secs: 1, upstream_header_timeout_secs: 15,
             inject_web_canaries: false,
             inject_json_canaries: false,
             bait_path_prefix: None,
@@ -125,7 +125,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
         enforce: crate::policy::EnforceConfig {
             webhook_url: None,
             webhook_secret_env: None,
-            webhook_timeout_ms: 1,
+            webhook_timeout_ms: 1, webhook_send_unbans: false,
             cloudflare_account_id: None,
             cloudflare_list_id: None,
             cloudflare_api_token_env: None,
