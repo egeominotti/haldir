@@ -211,6 +211,12 @@ pub(crate) fn maybe_handle_exploit_trap(
         Observation::CanaryTripped(canary_match.clone()),
         Some(canary_match), AuditRequest::new(ctx, uri.path()),
     );
+    let rx = if policy.shadow_mode { haldir_core::BehaviorReaction::ShadowTrap } else { haldir_core::BehaviorReaction::Tarpit };
+    crate::behavior_hook::maybe_emit(
+        state, ctx, haldir_core::BehaviorSurface::Inline, ctx.method, uri.path(), uri.query(),
+        headers, now_unix_ms(), haldir_core::SinkSubmissionKind::None, rx,
+        format!("exploit_trap:{}", kind.as_str()), false, None, Some(200),
+    );
     if policy.shadow_mode {
         return None;
     }

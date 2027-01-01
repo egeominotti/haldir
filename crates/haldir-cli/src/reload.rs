@@ -199,8 +199,26 @@ fn collect_restart_required(
     if prev.enforce != next.enforce { fields.push("enforce"); }
     if prev.tetragon != next.tetragon { fields.push("tetragon"); }
     if prev.decoy_services != next.decoy_services { fields.push("decoy_services"); }
-    if prev.observability != next.observability { fields.push("observability"); }
+    if observability_requires_restart(&prev.observability, &next.observability) {
+        fields.push("observability");
+    }
     fields
+}
+
+fn observability_requires_restart(
+    prev: &haldir_core::ObservabilityConfig,
+    next: &haldir_core::ObservabilityConfig,
+) -> bool {
+    prev.log_format != next.log_format
+        || prev.log_level != next.log_level
+        || prev.metrics_enabled != next.metrics_enabled
+        || prev.audit_jsonl_path != next.audit_jsonl_path
+        || prev.audit_max_bytes != next.audit_max_bytes
+        || prev.audit_max_backups != next.audit_max_backups
+        || prev.behavior_kv_path != next.behavior_kv_path
+        || prev.behavior_kv_max_bytes != next.behavior_kv_max_bytes
+        || prev.behavior_kv_max_backups != next.behavior_kv_max_backups
+        || prev.behavior_kv_queue_capacity != next.behavior_kv_queue_capacity
 }
 
 fn ssh_requires_restart(prev: &haldir_core::SshConfig, next: &haldir_core::SshConfig) -> bool {

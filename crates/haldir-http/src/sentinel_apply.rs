@@ -105,6 +105,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 "edge sentinel behavioral shadow detection"
             );
             emit_audit_log(&audit);
+            crate::behavior_hook::maybe_emit_sentinel_verdict(state, verdict, false, true, now_ms);
             let trip = CanaryTripRecord {
                 timestamp_ms: now_ms,
                 actor,
@@ -178,6 +179,7 @@ pub(crate) fn apply_sentinel_verdict(state: &HttpState, verdict: &SentinelVerdic
                 "edge sentinel behavioral tarpit enforced"
             );
             emit_audit_log(&audit);
+            crate::behavior_hook::maybe_emit_sentinel_verdict(state, verdict, true, snap.policy.shadow_mode, now_ms);
             let trip = CanaryTripRecord {
                 timestamp_ms: now_ms,
                 actor,

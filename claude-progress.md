@@ -2,6 +2,14 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Compressed Action|Reaction Behavioral KV Logging & Closed-Loop Embedding Extractor
+
+Added opt-in, zero-PII, proxy-agnostic Action|Reaction behavioral KV logging and a closed-loop trainer/embedding extractor so production traffic behind Nginx, Caddy, HAProxy, Traefik, or inline Haldir can feed both `haldir-sentinel-train` and external embedding/sequence models directly:
+
+- **Pure Sans-IO KV schema, codec & trajectory tracker (`crates/haldir-sentinel-proto/src/{behavior_kv,behavior_kv_codec,behavior_kv_parse}.rs`):** Single-line sanitized `k=v` v1 encoding with keyed BLAKE3 session pseudonym (`sid`), IP/`/64` hash (`ip`), per-session turn counter (`seq`), inter-arrival delta (`dt`), previous Haldir reaction (`prx`), external input features (`sf`, `m`, `ph`, `uh`, optional `ja4`, Goal-Sink `sub`, exact 24 Q8.8 `fv`, `fl`), and Haldir's reaction (`rx`, `why`, `bait`, `sink`, `sh`, `code`, `sc`, `sa`), plus lossless `to_sentinel_event_frame()` reconstruction and panic-free parser (`proptest` + 17th fuzz target `fuzz/fuzz_targets/fuzz_behavior_kv.rs`).
+- **Non-blocking crash-safe rotating `.kv.gz` writer (`crates/haldir-http/src/{behavior_log,behavior_writer,behavior_open,behavior_hook}.rs`):** Opt-in via `[observability] behavior_kv_path` (default unset). Dedicated OS thread (`haldir-bkv`) fed by a bounded `sync_channel` (`+0 ms` hot path, drop-on-saturation counter), symlink-safe `0600` file open (`O_NOFOLLOW | O_CLOEXEC`), crash-safe multi-member `flate2` gzip flushing every batch / 2s / shutdown, size rotation, and `SIGHUP` live-reloadable session-consistent allow sampling (`behavior_kv_allow_sample_bps`, attacks always 100%). Wired across `auth_check`, `inline_proxy`, `zero_rule_waf`, `waf_bridge`, `internal_api_bait`, `tarpit_sink`, `sentinel_apply`, and Linux Landlock `sandbox.rs`.
+- **Closed-loop `haldir-sentinel-train extract-kv` (`crates/haldir-sentinel-train/src/{kv_extract,kv_export}.rs`):** Streams `.kv`/`.kv.gz`/`-` oldest-first, retroactively labels full session trajectories (putting pre-trap attacker recon into `--out-attacks` and strictly clean sessions into `--out-benign` `.hds`), and exports `--out-embeddings <path.jsonl|.jsonl.gz>` with `action | reaction | next_actor_reaction` causal tuples plus normalized `step_embedding_32` and `window_embedding_16` vectors.
+
 ## Docs Fact-Check Against Code + Rollout, Troubleshooting & Configuration Pages (2027-01-01, docs-only)
 
 Checked every config key, default, flag, path, metric and snippet on the 10 docs pages against the Rust source (no cargo run: source reading only), and added three pages.

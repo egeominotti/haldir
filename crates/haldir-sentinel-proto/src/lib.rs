@@ -4,6 +4,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod arch;
+pub mod behavior_kv;
+mod behavior_kv_codec;
+mod behavior_kv_parse;
 pub mod features;
 mod features_classify;
 mod hmdl_codec;

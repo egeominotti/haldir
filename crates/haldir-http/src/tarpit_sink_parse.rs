@@ -1,6 +1,6 @@
 use axum::http::HeaderMap;
 use axum::http::header::CONTENT_TYPE;
-use haldir_core::{SinkSubmission, SinkWords};
+use haldir_core::{SinkSubmission, SinkSubmissionKind, SinkWords};
 use serde_json::Value;
 
 const MAX_FORM_FIELD_NAMES: usize = 8;
@@ -71,6 +71,22 @@ impl ParsedSubmission {
             out.parse_pairs(words, q, false);
         }
         out
+    }
+
+    pub(super) fn submission_kind(
+        &self, overthink_solved: bool, invalid_token: bool, has_body: bool,
+    ) -> SinkSubmissionKind {
+        if overthink_solved {
+            SinkSubmissionKind::OverthinkOk
+        } else if invalid_token {
+            SinkSubmissionKind::TokenBad
+        } else if self.sync_token.is_some() {
+            SinkSubmissionKind::TokenOk
+        } else if has_body || !self.field_names.is_empty() || self.action.is_some() || self.proof_code.is_some() {
+            SinkSubmissionKind::Form
+        } else {
+            SinkSubmissionKind::None
+        }
     }
 
     pub(super) fn as_submission(&self) -> SinkSubmission<'_> {

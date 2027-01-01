@@ -317,6 +317,7 @@ jobs:
           meta = json.load(sys.stdin)
           bins = sorted(t["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"])
           expected = [
+              "fuzz_behavior_kv",
               "fuzz_camouflage",
               "fuzz_canonical",
               "fuzz_decoy_elastic",
@@ -334,7 +335,7 @@ jobs:
               "fuzz_vfs_shell",
               "fuzz_waf",
           ]
-          assert len(bins) == 16 and bins == expected, f"unexpected fuzz targets: {bins}"
+          assert len(bins) == 17 and bins == expected, f"unexpected fuzz targets: {bins}"
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
 

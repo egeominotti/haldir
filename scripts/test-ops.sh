@@ -262,9 +262,9 @@ subnet="$(sed -n 's/^ *- subnet: *"\([^"]*\)".*/\1/p' docker-compose.yml)"
 compose_section="$(awk '/^## /{on=/Docker Compose/} on' docs-site/src/content/docs/docs/index.mdx)"
 trust="trusted_proxies = \[\"127.0.0.1/8\", \"::1/128\", \"${subnet}\"\]"
 grep -q -- "${trust}" docker-compose.yml || fail "the steps in docker-compose.yml do not trust ${subnet}"
-grep -q -- "^${trust}" <<<"${compose_section}" || fail "index.mdx: the Docker overrides do not trust ${subnet}"
+grep -qE -- "^[[:space:]]*${trust}" <<<"${compose_section}" || fail "index.mdx: the Docker overrides do not trust ${subnet}"
 # After a [table] header the key would belong to that table.
-awk '/^trusted_proxies/{ok=!table} /^\[/{table=1} END{exit !ok}' <<<"${compose_section}" || fail "index.mdx: trusted_proxies must come before the first [table]"
+awk '/^[[:space:]]*trusted_proxies/{ok=!table} /^[[:space:]]*\[[a-z_]+\]/{table=1} END{exit !ok}' <<<"${compose_section}" || fail "index.mdx: trusted_proxies must come before the first [table]"
 grep -q trusted_proxies deploy/proxies/k8s-ingress.yaml || fail "k8s-ingress.yaml must say that Haldir has to trust the ingress controller"
 pass "container instructions make Haldir trust the proxy in front of it"
 # Without it nginx answers an upload over 1 MB with a 500, whatever limit the site has set.

@@ -216,6 +216,12 @@ fn serve_tarpit_sink_for_method(
     if render.invalid_token {
         metrics::counter!("haldir_tarpit_sink_invalid_tokens_total").increment(1);
     }
+    let sub = parsed.submission_kind(render.overthink_solved, render.invalid_token, !body_bytes.is_empty());
+    crate::behavior_hook::maybe_emit(
+        state, ctx, haldir_core::BehaviorSurface::Sink, method, canonical.as_str(), uri.query(),
+        headers, now_unix_ms(), sub, haldir_core::BehaviorReaction::SinkStep,
+        format!("sink:{}", mode.as_str()), false, Some(render.stage_label), Some(200),
+    );
 
     let text = render.body.as_str();
     let max_bytes = policy.http.tarpit_max_body_bytes;

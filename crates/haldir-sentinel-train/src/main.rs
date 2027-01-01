@@ -15,6 +15,7 @@ use haldir_sentinel_train::export::{
     keygen_to_dir, validate_sk_file, validate_window_header_args, verify_hmdl_file,
     write_signed_hmdl,
 };
+use haldir_sentinel_train::kv_extract::{KvExtractOptions, extract_behavior_kv};
 use haldir_sentinel_train::nn_train::{train_model, validate_train_config};
 use haldir_sentinel_train::quantize::calibrate_and_quantize;
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
@@ -54,6 +55,34 @@ fn run(cli: Cli) -> Result<(), TrainError> {
                 stats.lines_read,
                 stats.events_kept,
                 stats.events_filtered,
+                stats.parse_errors
+            );
+        }
+        Command::ExtractKv {
+            logs,
+            out_benign,
+            out_attacks,
+            out_embeddings,
+            min_events,
+            max_windows,
+        } => {
+            let stats = extract_behavior_kv(
+                &logs,
+                KvExtractOptions {
+                    min_events,
+                    max_windows,
+                    out_benign,
+                    out_attacks,
+                    out_embeddings,
+                },
+            )?;
+            println!(
+                "Extracted behavioral KV dataset: sessions={} benign_windows={} attack_windows={} embedding_rows={} (lines={} parse_errors={})",
+                stats.sessions_seen,
+                stats.benign_windows,
+                stats.attack_windows,
+                stats.embedding_rows,
+                stats.lines_read,
                 stats.parse_errors
             );
         }

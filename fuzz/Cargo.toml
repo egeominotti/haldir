@@ -128,3 +128,10 @@ path = "fuzz_targets/fuzz_tarpit_sink.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_behavior_kv"
+path = "fuzz_targets/fuzz_behavior_kv.rs"
+test = false
+doc = false
+bench = false

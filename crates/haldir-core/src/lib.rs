@@ -68,6 +68,13 @@ pub use decoys::mcp::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpThing, McpTool, McpWord,
 };
 pub use decoys::{Story, render_exploit_decoy};
+pub use haldir_sentinel_proto::behavior_kv::{
+    BEHAVIOR_IP_HASH_MASK, BEHAVIOR_KV_VERSION, BehaviorKvError, BehaviorKvRecord,
+    BehaviorReaction, BehaviorSessionTracker, BehaviorSurface, MAX_BEHAVIOR_KV_LINE_BYTES,
+    MAX_BEHAVIOR_TRACKED_SESSIONS, SinkSubmissionKind, behavior_sample_selected,
+    derive_behavior_ip_hash, derive_behavior_sid, encode_behavior_kv_into,
+    encode_behavior_kv_line, parse_behavior_kv_line, sanitize_kv_token,
+};
 pub use ja4::{JA4_LEN, parse_tls_client_hello_ja4};
 pub use moment::Moment;
 pub use policy::{

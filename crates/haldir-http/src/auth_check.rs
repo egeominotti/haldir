@@ -8,7 +8,7 @@ use axum::http::header::LINK;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{any, get};
-use haldir_core::{ActorKey, CanaryMatch, CanonicalError, CoreEffect, Observation, normalize_path_cow};
+use haldir_core::{ActorKey, BehaviorReaction, BehaviorSurface, CanaryMatch, CanonicalError, CoreEffect, Observation, SinkSubmissionKind, normalize_path_cow};
 use haldir_enforce::BanVerdict;
 use tracing::warn;
 
@@ -134,12 +134,14 @@ fn evaluate_check(
             count_decision(state, "block");
             materialize_session_actor(&mut ctx, use_session, headers);
             note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
+            crate::behavior_hook::maybe_emit_check_banned(state, &ctx, suffix_uri, method, uri, headers, other_uri, now_ms, BehaviorReaction::Block, "banned_drop", 403);
             return Ok(block_response());
         }
         BanVerdict::Tarpit => {
             count_decision(state, "tarpit");
             materialize_session_actor(&mut ctx, use_session, headers);
             note_banned_check(state, &ctx, suffix_uri, uri, headers, other_uri);
+            crate::behavior_hook::maybe_emit_check_banned(state, &ctx, suffix_uri, method, uri, headers, other_uri, now_ms, BehaviorReaction::Tarpit, "banned_tarpit", tarpit_status.as_u16());
             return Ok(tarpit_response(tarpit_status));
         }
         BanVerdict::Allow => {}
@@ -166,7 +168,7 @@ fn evaluate_check(
         });
         if let Some(canary_match) = canary_match {
             materialize_session_actor(&mut ctx, use_session, headers);
-            return Some(decision_from_canary(state, ctx.actor_key.clone(), canary_match, tarpit_status, request));
+            return Some(decision_from_canary(state, &ctx, ctx.actor_key.clone(), canary_match, tarpit_status, request, check_method, raw_path, query, headers, now_ms));
         }
         if policy.http.wp_users_decoy
             && !allowlisted
@@ -174,6 +176,7 @@ fn evaluate_check(
             && crate::internal_api_bait::is_wp_users_enum_request(check_method, canonical.as_ref(), query, headers)
         {
             count_decision(state, "tarpit");
+            crate::behavior_hook::maybe_emit(state, &ctx, BehaviorSurface::Check, check_method, raw_path, query, headers, now_ms, SinkSubmissionKind::None, BehaviorReaction::WpDecoy, "wp_users_decoy", false, None, Some(tarpit_status.as_u16()));
             return Some(tarpit_response(tarpit_status));
         }
         if policy.http.exploit_traps
@@ -187,7 +190,7 @@ fn evaluate_check(
             if !from_user_agent { materialize_session_actor(&mut ctx, use_session, headers); }
             let enforce_actor = if from_user_agent { ActorKey::Ip(ctx.client_ip) } else { ctx.actor_key.clone() };
             let canary_match = exploit_trap_canary_match(state, kind);
-            return Some(decision_from_canary(state, enforce_actor, canary_match, tarpit_status, request));
+            return Some(decision_from_canary(state, &ctx, enforce_actor, canary_match, tarpit_status, request, check_method, raw_path, query, headers, now_ms));
         }
         maybe_handle_check_waf_pairs(
             state, policy, &mut ctx, use_session, headers, check_method, raw_path, query, pairs, tarpit_status, counted, now_ms, allowlisted,
@@ -210,14 +213,13 @@ fn evaluate_check(
 
     if state.sentinel.is_some() && !allowlisted && snap.policy.sentinel.enabled {
         materialize_session_actor(&mut ctx, use_session, headers);
-        crate::sentinel_hook::maybe_emit_check(
-            &snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted,
-        );
+        crate::sentinel_hook::maybe_emit_check(&snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted);
     }
+    let attach_bait = policy.http.inject_web_canaries && !allowlisted;
+    let rx = if attach_bait { BehaviorReaction::AllowBait } else { BehaviorReaction::Allow };
+    crate::behavior_hook::maybe_emit(state, &ctx, BehaviorSurface::Check, check_method, raw_path, query, headers, now_ms, SinkSubmissionKind::None, rx, "clean", attach_bait, None, Some(200));
     count_decision(state, "allow");
-    Ok(allow_response_with_bait(
-        &state.node_secret, &snap, canonical.as_ref(), now_ms, policy.http.inject_web_canaries && !allowlisted,
-    ))
+    Ok(allow_response_with_bait(&state.node_secret, &snap, canonical.as_ref(), now_ms, attach_bait))
 }
 
 /// The visitor is banned already. A planted key that they use is written down, and nothing else.
@@ -227,33 +229,30 @@ fn note_banned_check(state: &HttpState, ctx: &RequestContext, suffix_uri: Option
     note_banned_key(state, ctx, query, path, headers);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decision_from_canary(
-    state: &HttpState,
-    actor_key: ActorKey,
-    canary_match: CanaryMatch,
-    tarpit_status: StatusCode,
-    request: AuditRequest<'_>,
+    state: &HttpState, ctx: &RequestContext, actor_key: ActorKey, canary_match: CanaryMatch,
+    tarpit_status: StatusCode, request: AuditRequest<'_>, method: &str, path: &str,
+    query: Option<&str>, headers: &HeaderMap, now_ms: u64,
 ) -> Response {
-    let effects = evaluate_and_apply(
-        state,
-        actor_key,
-        Observation::CanaryTripped(canary_match.clone()),
-        Some(canary_match),
-        request,
-    );
+    let reason = if canary_match.source.is_empty() { canary_match.kind.as_str().to_owned() } else { canary_match.source.clone() };
+    let effects = evaluate_and_apply(state, actor_key, Observation::CanaryTripped(canary_match.clone()), Some(canary_match), request);
     for effect in effects {
         match effect {
             CoreEffect::ServeTarpit => {
                 count_decision(state, "tarpit");
+                crate::behavior_hook::maybe_emit(state, ctx, BehaviorSurface::Check, method, path, query, headers, now_ms, SinkSubmissionKind::None, BehaviorReaction::Tarpit, reason, false, None, Some(tarpit_status.as_u16()));
                 return tarpit_response(tarpit_status);
             }
             CoreEffect::DenyBlocked => {
                 count_decision(state, "block");
+                crate::behavior_hook::maybe_emit(state, ctx, BehaviorSurface::Check, method, path, query, headers, now_ms, SinkSubmissionKind::None, BehaviorReaction::Block, reason, false, None, Some(403));
                 return block_response();
             }
             _ => {}
         }
     }
+    crate::behavior_hook::maybe_emit(state, ctx, BehaviorSurface::Check, method, path, query, headers, now_ms, SinkSubmissionKind::None, BehaviorReaction::ShadowTrap, reason, false, None, Some(200));
     count_decision(state, "allow");
     allow_response()
 }

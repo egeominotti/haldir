@@ -80,6 +80,12 @@ async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>,
         InlineDecision::Block => {
             count_decision(state, "block");
             note_banned_request(state, &ctx, req.uri(), req.headers());
+            crate::behavior_hook::maybe_emit(
+                state, &ctx, haldir_core::BehaviorSurface::Inline, req.method().as_str(),
+                req.uri().path(), req.uri().query(), req.headers(), now_unix_ms(),
+                haldir_core::SinkSubmissionKind::None, haldir_core::BehaviorReaction::Block,
+                "banned_drop", false, None, Some(403),
+            );
             drop_close_response()
         }
         InlineDecision::Tarpit { read_body } => {
@@ -219,6 +225,9 @@ async fn forward_upstream(
     let reader = Reader::of(state, ctx, &parts.uri, &parts.headers);
     let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
+    let behavior_event = crate::behavior_hook::build_inline_allow_event(
+        state, ctx, &parts.method, &parts.uri, &parts.headers, inject_any_canaries && !allowlisted,
+    );
     prepare_upstream_headers(
         &mut parts.headers,
         &parts.method,
@@ -262,6 +271,7 @@ async fn forward_upstream(
     };
 
     crate::sentinel_hook::emit_inline_frame(state, sentinel_frame, Some(upstream_resp.status().as_u16()));
+    crate::behavior_hook::emit_inline_allow_event(state, behavior_event, upstream_resp.status().as_u16());
     let mut out_headers = std::mem::take(upstream_resp.headers_mut());
     strip_hop_by_hop_headers(&mut out_headers);
 

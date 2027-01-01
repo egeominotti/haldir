@@ -296,7 +296,7 @@ Where bans go beyond Haldir itself: the OS firewall, Linux XDP, webhooks, alerts
 
 ## `[observability]`
 
-Logs, the audit file for your SIEM, and Prometheus metrics. Every key needs a restart. See [SIEM logging](../waf-sinks/#siem-logging).
+Logs, the audit file for your SIEM, optional compressed Action|Reaction behavioral KV logging, and Prometheus metrics. Every key needs a restart except `behavior_kv_allow_sample_bps` (hot-reloaded on `SIGHUP`). See [SIEM logging](../waf-sinks/#siem-logging) and [Edge AI Sentinel](../sentinel/#training).
 
 | Key | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -306,6 +306,11 @@ Logs, the audit file for your SIEM, and Prometheus metrics. Every key needs a re
 | `audit_jsonl_path` | string | unset | Audit log file (mode `0600`), rotated by size |
 | `audit_max_bytes` | integer | `52428800` (50 MiB) | Size at which the audit log rotates. Must be above 0 |
 | `audit_max_backups` | integer | `5` | Rotated files kept. At most `100` |
+| `behavior_kv_path` | string | unset | Zero-PII Action\|Reaction behavioral KV log (mode `0600`, symlink-safe). Ends in `.gz` for crash-safe multi-member gzip compression (~15–25 B/req) |
+| `behavior_kv_max_bytes` | integer | `26214400` (25 MiB) | Size at which the behavioral KV file rotates. Must be above 0 |
+| `behavior_kv_max_backups` | integer | `10` | Rotated behavioral KV backups kept. At most `100` |
+| `behavior_kv_allow_sample_bps` | integer | `10000` (100%) | Session-consistent sampling rate (`0..=10000` basis points) for clean `allow`/`allow_bait` sessions; attacks, traps, WAF, Goal-Sink, and Sentinel turns are always logged at 100%. Hot-reloaded on `SIGHUP` |
+| `behavior_kv_queue_capacity` | integer | `4096` | Bounded non-blocking channel capacity (`64..=65536`); drops on saturation with `+0 ms` hot-path latency |
 
 ## `[sentinel]`
 

@@ -282,5 +282,12 @@ fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     if prev.sentinel.queue_capacity != next.sentinel.queue_capacity {
         restart_required.push("sentinel.queue_capacity");
     }
+    if prev.observability.behavior_kv_path != next.observability.behavior_kv_path
+        || prev.observability.behavior_kv_max_bytes != next.observability.behavior_kv_max_bytes
+        || prev.observability.behavior_kv_max_backups != next.observability.behavior_kv_max_backups
+        || prev.observability.behavior_kv_queue_capacity != next.observability.behavior_kv_queue_capacity
+    {
+        restart_required.push("observability.behavior_kv");
+    }
     ReloadDiff { restart_required }
 }

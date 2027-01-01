@@ -14,6 +14,10 @@ mod audit_log;
 mod bait_cache;
 #[cfg(test)]
 mod balance_tests;
+mod behavior_hook;
+pub mod behavior_log;
+mod behavior_open;
+mod behavior_writer;
 mod begin;
 mod body_label;
 mod bound_body;

@@ -204,6 +204,30 @@ haldir-sentinel-train verify-hmdl \
   --pk ~/.haldir-sentinel-pki/sentinel-model-mldsa65.pk
 ```
 
+### Closed-loop Action|Reaction behavioral KV logging (proxy-agnostic)
+
+Instead of parsing proxy-specific Caddy logs, you can enable Haldir's built-in **zero-PII compressed KV behavioral log** directly in `[observability]`. It works identically behind Nginx, Caddy, HAProxy, Traefik, or inline Haldir, recording each turn's external input, Haldir's reaction (`allow_bait`, `tarpit`, `block`, `waf_*`, `wp_decoy`, `sink_step`, `sentinel_*`), the prior turn's reaction (`prx`), inter-arrival delta (`dt`), Goal-Sink interaction (`sub`, `sink`), optional TLS `ja4`, and the exact 24 Q8.8 feature vector (`fv`):
+
+```toml title="haldir.toml ([observability] compressed Action|Reaction KV log)"
+[observability]
+behavior_kv_path = "/var/lib/haldir/behavior.kv.gz" # .gz writes crash-safe multi-member gzip (~15-25 B/req)
+behavior_kv_max_bytes = 26214400                    # 25 MiB per rotated file
+behavior_kv_max_backups = 10
+behavior_kv_allow_sample_bps = 10000                # 10000 = 100% (SIGHUP hot-reloadable; attacks always 100%)
+```
+
+Then convert rotated `.kv.gz` files directly into closed-loop `.hds` Sentinel training sets and/or Action|Reaction + normalized 32+16 behavioral embedding JSONL datasets:
+
+```bash title="Closed-loop KV extraction (.hds + Action|Reaction embeddings)"
+haldir-sentinel-train extract-kv \
+  --log /var/lib/haldir/behavior.kv.gz.1 \
+  --log /var/lib/haldir/behavior.kv.gz \
+  --out-benign /tmp/benign.hds \
+  --out-attacks /tmp/attacks.hds \
+  --out-embeddings /tmp/action_reaction_embeddings.jsonl.gz \
+  --min-events 6
+```
+
 <details>
 <summary>Trainer v4 options (all on by default, each can be turned off)</summary>
 

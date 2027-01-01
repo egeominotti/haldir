@@ -19,6 +19,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 use crate::bait_cache::BaitCache;
+use crate::behavior_log::BehaviorLogHandle;
 use crate::buffers::FastUploads;
 use crate::sending::SendRoom;
 use crate::upstream::Upstream;
@@ -223,6 +224,7 @@ pub(crate) struct HttpStateInner {
     pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
     pub(crate) decision_counters: crate::decisions::DecisionCounters,
     pub(crate) sentinel: Option<SentinelHandle>,
+    pub(crate) behavior_log: Option<BehaviorLogHandle>,
     pub(crate) waf_log: Arc<WafDetectionLog>,
     pub(crate) stage: Arc<Stage>,
 }

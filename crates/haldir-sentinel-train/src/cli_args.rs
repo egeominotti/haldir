@@ -77,6 +77,23 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = CliExtractMode::Benign)]
         mode: CliExtractMode,
     },
+    /// Stream Haldir compressed behavioral KV logs (.kv, .kv.gz, or '-') into closed-loop
+    /// .hds Sentinel training sets and/or Action|Reaction embedding JSONL(.gz) datasets.
+    ExtractKv {
+        /// Behavioral KV log to read; repeat oldest first.
+        #[arg(long = "log", required = true)]
+        logs: Vec<String>,
+        #[arg(long)]
+        out_benign: Option<PathBuf>,
+        #[arg(long)]
+        out_attacks: Option<PathBuf>,
+        #[arg(long)]
+        out_embeddings: Option<PathBuf>,
+        #[arg(long, default_value_t = 6)]
+        min_events: usize,
+        #[arg(long)]
+        max_windows: Option<usize>,
+    },
     /// Generate deterministic synthetic behavioral windows across all 4 classes.
     GenSim {
         #[arg(long)]

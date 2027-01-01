@@ -14,6 +14,7 @@ use crate::buffers::{FastUploads, LARGEST_WINDOW, Windows, beside_http3, permits
 use crate::inline_permit::InlineBulkhead;
 use crate::memory_room::{Ceiling, Memory, few_and_many};
 use crate::auth_check::{build_admin_router, build_control_admin_router};
+use crate::behavior_log::{BehaviorLogWorker, init_behavior_channel, run_optional_behavior_writer};
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::check_service::accept_check_loop;
 use crate::check_unix::{BoundCheckUnix, accept_check_unix_loop, bind_check_unix_socket};
@@ -49,6 +50,7 @@ pub struct HaldirHttpServer {
     peer_listener: Option<StdTcpListener>,
     http3_bound: Option<BoundHttp3>,
     sentinel_rx: Option<tokio::sync::mpsc::Receiver<haldir_core::SentinelEventFrame>>,
+    behavior_worker: Option<BehaviorLogWorker>,
     local_addr: SocketAddr,
     admin_addr: SocketAddr,
     check_addr: Option<SocketAddr>,
@@ -162,9 +164,8 @@ impl HaldirHttpServer {
             peer_secret: Arc::new(cfg.peer_secret), sentinel_secret: Arc::new(cfg.sentinel_secret),
             peer_ml_dsa_verify_keys: Arc::new(peer_ml_dsa_verify_keys),
         };
-        let (sentinel, sentinel_rx) = init_sentinel_channel(
-            startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity,
-        );
+        let (sentinel, sentinel_rx) = init_sentinel_channel(startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity);
+        let (behavior_log, behavior_worker) = init_behavior_channel(&startup_policy.observability, deps.node_secret)?;
         let state = HttpState::new(HttpStateInner {
             memory, inline_permits, inspect_permits, fast_uploads: FastUploads::new(), send_room: SendRoom::within(memory_limit), begin: Begin::within(memory_limit, cfg.unread_response_timeout),
             tarpit_permits: Arc::new(Semaphore::new(tarpit_permits)), trap_bodies: Arc::new(Semaphore::new(TRAP_BODIES)),
@@ -186,10 +187,10 @@ impl HaldirHttpServer {
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(ShardedRateGuard::new()),
             waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
+            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, behavior_log, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });
         Ok(Self {
-            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx,
+            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx, behavior_worker,
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
@@ -254,36 +255,33 @@ impl HaldirHttpServer {
             max_connections_per_ip: Some(max_connections_per_ip), enforce_peer_allowlist: true, ..internal_opts
         };
         let peer_fut = async {
-            match self.peer_listener {
-                Some(std_peer) => {
-                    let l = TcpListener::from_std(std_peer)?;
-                    accept_loop(l, build_peer_router(self.state.clone()), self.state.clone(), peer_tls_slot, peer_opts, shutdown_rx.clone()).await
-                }
-                None => Ok(()),
-            }
+            if let Some(std_peer) = self.peer_listener {
+                let l = TcpListener::from_std(std_peer)?;
+                accept_loop(l, build_peer_router(self.state.clone()), self.state.clone(), peer_tls_slot, peer_opts, shutdown_rx.clone()).await
+            } else { Ok(()) }
         };
         let admin_router = if self.check_listener.is_some() || self.check_unix_listener.is_some() {
             build_control_admin_router(self.state.clone())
         } else { build_admin_router(self.state.clone()) };
         let check_fut = async {
-            match self.check_listener {
-                Some(std_check) => accept_check_loop(TcpListener::from_std(std_check)?, self.state.clone(), internal_opts, shutdown_rx.clone()).await,
-                None => Ok(()),
-            }
+            if let Some(std_check) = self.check_listener {
+                accept_check_loop(TcpListener::from_std(std_check)?, self.state.clone(), internal_opts, shutdown_rx.clone()).await
+            } else { Ok(()) }
         };
         let check_unix_fut = async {
-            match self.check_unix_listener {
-                Some(bound) => accept_check_unix_loop(bound, self.state.clone(), internal_opts, shutdown_rx.clone()).await,
-                None => Ok(()),
-            }
+            if let Some(bound) = self.check_unix_listener {
+                accept_check_unix_loop(bound, self.state.clone(), internal_opts, shutdown_rx.clone()).await
+            } else { Ok(()) }
         };
         let (sm, sa) = (self.state.clone(), self.state.clone());
         let sentinel_pair = self.state.sentinel.clone().zip(self.sentinel_rx).map(|(h, rx)| (h, rx, startup_socket));
         let sentinel_fut = run_optional_bridge(sentinel_pair, self.state.clone(), shutdown_rx.clone());
+        let behavior_fut = run_optional_behavior_writer(self.behavior_worker, shutdown_rx.clone());
         tokio::try_join!(
             accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
             accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-            check_fut, check_unix_fut, peer_fut, h3_fut, sentinel_fut, crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
+            check_fut, check_unix_fut, peer_fut, h3_fut, sentinel_fut, behavior_fut,
+            crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
         )?;
         Ok(())
     }

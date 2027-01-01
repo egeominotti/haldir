@@ -66,6 +66,8 @@ pub(crate) fn maybe_handle_check_waf_pairs(
     materialize_session_actor(ctx, use_session, headers);
     let mode = apply_waf_finding(state, policy, ctx, raw_path, finding);
     count_waf_decision(state, mode);
+    let status = match mode { WafMode::Detect => 200, WafMode::Tarpit => tarpit_status.as_u16(), WafMode::Block => 403 };
+    crate::behavior_hook::maybe_emit_waf(state, ctx, haldir_core::BehaviorSurface::Check, method, raw_path, query, headers, now_ms, finding.kind, mode, Some(status));
     match mode {
         WafMode::Detect => None,
         WafMode::Tarpit => Some(tarpit_response(tarpit_status)),
@@ -160,6 +162,8 @@ fn enforce_surface_waf(
         state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10, &Counted::default(),
     )?;
     let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
+    let status = match mode { WafMode::Detect | WafMode::Tarpit => 200, WafMode::Block => 403 };
+    crate::behavior_hook::maybe_emit_waf(state, ctx, haldir_core::BehaviorSurface::Inline, method, raw_path, uri.query(), headers, now_unix_ms(), finding.kind, mode, Some(status));
     let resp = match mode {
         WafMode::Detect => return None,
         WafMode::Tarpit => serve_waf_tarpit(state, ctx, method, raw_path, headers),

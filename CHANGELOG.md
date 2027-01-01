@@ -5,6 +5,20 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.26] - 2027-01-02
+
+Added proxy-agnostic, zero-PII compressed Action|Reaction behavioral KV logging (`[observability] behavior_kv_*`) and the closed-loop `haldir-sentinel-train extract-kv` pipeline for direct Sentinel `.hds` retraining and normalized `32+16` behavioral embedding export.
+
+### Added
+
+- **Pure Sans-IO Action|Reaction behavioral KV schema, codec, parser & LRU tracker (`crates/haldir-sentinel-proto/src/{behavior_kv,behavior_kv_codec,behavior_kv_parse}.rs`):**
+  - Compact single-line `k=v` v1 format linking consecutive turns via keyed BLAKE3 `sid`, IP/`/64` `ip`, `seq`, `dt`, previous Haldir reaction (`prx`), external input features (`sf`, `m`, `ph`, `uh`, optional `ja4`, Goal-Sink `sub`, exact 24 Q8.8 `fv`, `fl`), and Haldir's reaction (`rx`, `why`, `bait`, `sink`, `sh`, `code`, `sc`, `sa`), plus lossless `to_sentinel_event_frame()` reconstruction and the **17th fuzz target** (`fuzz/fuzz_targets/fuzz_behavior_kv.rs`).
+- **Non-blocking crash-safe rotating `.kv.gz` writer & full HTTP surface hooks (`crates/haldir-http/src/{behavior_log,behavior_writer,behavior_open,behavior_hook}.rs`):**
+  - Opt-in via `[observability] behavior_kv_path` (default unset). Dedicated OS thread (`haldir-bkv`) fed by a bounded `sync_channel` (`+0 ms` hot path, drop-on-saturation counter), `0600` symlink-safe open (`O_NOFOLLOW | O_CLOEXEC`), crash-safe multi-member `flate2` gzip flushing every batch / 2s / shutdown, size rotation, Linux Landlock `rw_paths` wiring (`crates/haldir-cli/src/sandbox.rs`), and `SIGHUP` hot-reloadable session-consistent allow sampling (`behavior_kv_allow_sample_bps`, attacks always 100%).
+  - Instrumented across `/_haldir/check`, `inline` reverse proxy (with real upstream HTTP status flags), Zero-Rule WAF, exploit traps, `wp_users_decoy`, interactive Goal-Sink steps, and accepted Edge Sentinel verdicts.
+- **Closed-loop `haldir-sentinel-train extract-kv` (`crates/haldir-sentinel-train/src/{kv_extract,kv_export}.rs`):**
+  - Streams `.kv`, multi-member `.kv.gz`, or `-` (stdin) oldest-first, retroactively labels full session trajectories into `--out-benign` / `--out-attacks` `.hds` Sentinel training sets, and exports `--out-embeddings <path.jsonl|.jsonl.gz>` with `action | reaction | next_actor_reaction` causal tuples plus normalized `step_embedding_32` and `window_embedding_16` vectors.
+
 ## [0.3.25] - 2027-01-01
 
 Closed every documented code-fixable known limit across session fingerprinting, native inline TLS JA4 extraction, inline upstream timeouts, `forward_auth` `robots.txt` emission, real LLM token usage accounting, forward-compatible fleet reporting, opt-in signed webhook unbans, and Proxmox KVM profiling for `http.tarpit_sink` & JA4 parsing. Verified end-to-end on Debian 13 Linux `6.12.118` Proxmox KVM (`D01..D19` `32/32` PASS, `haldir-http` `158/158` PASS, `haldir-decoy` `17/17` PASS, live 6-feature E2E PASS, 4-pillar Proxmox KVM profiling PASS, TLA+ `everystate` PASS, DST 200 seeds `0` violations, Honeyval `0.0000` benign FP, 8/8 agent invariants).

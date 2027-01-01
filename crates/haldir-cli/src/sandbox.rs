@@ -164,8 +164,8 @@ pub(crate) fn writable_data_dirs(cfg: &HaldirConfig) -> Vec<PathBuf> {
     if !is_memory_sqlite_path(&cfg.storage.sqlite_path) && !is_root_path(Path::new(cfg.storage.sqlite_path.trim())) {
         push_non_root_dir(&mut dirs, sqlite_data_dir(&cfg.storage.sqlite_path));
     }
-    if let Some(audit) = non_empty(cfg.observability.audit_jsonl_path.as_deref()) {
-        push_non_root_dir(&mut dirs, parent_dir_of(Path::new(audit)));
+    for log_path in [cfg.observability.audit_jsonl_path.as_deref(), cfg.observability.behavior_kv_path.as_deref()].into_iter().filter_map(non_empty) {
+        push_non_root_dir(&mut dirs, parent_dir_of(Path::new(log_path)));
     }
     if cfg.ssh.enabled && let Some(host_key) = non_empty(Some(cfg.ssh.host_key_path.as_str())) {
         push_non_root_dir(&mut dirs, parent_dir_of(Path::new(host_key)));

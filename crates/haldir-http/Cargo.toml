@@ -15,6 +15,7 @@ aws-lc-rs = "1.20"
 axum = { workspace = true, features = ["json", "query", "tokio"] }
 blake3 = { workspace = true }
 bytes = "1"
+flate2 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 h2 = "0.4"
 h3 = { version = "0.0.9", default-features = false }

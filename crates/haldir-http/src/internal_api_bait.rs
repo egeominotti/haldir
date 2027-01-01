@@ -123,6 +123,11 @@ pub(crate) fn maybe_handle_wp_users_decoy(
     apply_tarpit_headers(answer.headers_mut(), "application/json; charset=UTF-8", None, rest_headers(&reader.origin(&snap), 2, 1));
     tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %ctx.client_ip, "unauthenticated WP REST users recon intercepted");
     metrics::counter!("haldir_internal_api_decoys_total", "route" => "wp_rest_users").increment(1);
+    crate::behavior_hook::maybe_emit(
+        state, ctx, haldir_core::BehaviorSurface::Inline, method, uri.path(), uri.query(), headers,
+        now_unix_ms(), haldir_core::SinkSubmissionKind::None, haldir_core::BehaviorReaction::WpDecoy,
+        "wp_users_decoy", false, None, Some(200),
+    );
     note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, taking_id(state, ctx, WP_REST_USERS_DOMAIN), Vec::new());
     Some(answer)
 }
