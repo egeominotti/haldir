@@ -274,27 +274,5 @@ pub fn parse_tls_client_hello_ja4(record: &[u8]) -> Option<[u8; JA4_LEN]> {
 }
 
 #[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn verify_ja4_client_hello_parser_never_panics_and_validates() {
-        let raw: [u8; 62] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= raw.len());
-        if let Some(parsed) = parse_client_hello_fields(&raw[..len]) {
-            let fp = assemble_ja4(&parsed, *b"0123456789ab", *b"cdef01234567");
-            assert_eq!(fp.len(), JA4_LEN);
-            assert_eq!(fp[0], b't');
-            assert!(fp[3] == b'd' || fp[3] == b'i');
-            assert!(fp[4].is_ascii_digit() && fp[5].is_ascii_digit());
-            assert!(fp[6].is_ascii_digit() && fp[7].is_ascii_digit());
-            assert_eq!(fp[10], b'_');
-            assert_eq!(fp[23], b'_');
-            let idx: usize = kani::any();
-            kani::assume(idx < JA4_LEN);
-            assert!(fp[idx].is_ascii_graphic());
-        }
-    }
-}
+#[path = "ja4_kani.rs"]
+mod kani_proofs;
