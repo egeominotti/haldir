@@ -84,22 +84,22 @@ fn scan_delimited_subst(input: &[u8], open: &[u8], close: u8) -> bool {
     false
 }
 
-#[inline]
-fn next_chain_sep(tail: &[u8], has_nl: bool) -> Option<usize> {
-    #[cfg(not(kani))] {
-        let sep = memchr::memchr3(b';', b'|', b'&', tail);
-        if !has_nl { return sep; }
-        match (sep, memchr::memchr(b'\n', tail)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
-    }
-    #[cfg(kani)] { let _ = has_nl; tail.iter().position(|&b| matches!(b, b';' | b'|' | b'&' | b'\n')) }
+fn find_sep3(input: &[u8], from: usize) -> Option<usize> {
+    let tail = input.get(from..)?;
+    #[cfg(not(kani))] { memchr::memchr3(b';', b'|', b'&', tail).map(|r| from + r) }
+    #[cfg(kani)] { tail.iter().position(|&b| matches!(b, b';' | b'|' | b'&')).map(|r| from + r) }
+}
+
+fn find_nl(input: &[u8], from: usize) -> Option<usize> {
+    let tail = input.get(from..)?;
+    #[cfg(not(kani))] { memchr::memchr(b'\n', tail).map(|r| from + r) }
+    #[cfg(kani)] { tail.iter().position(|&b| b == b'\n').map(|r| from + r) }
 }
 
 fn scan_chained_commands(input: &[u8]) -> bool {
-    #[cfg(not(kani))] let has_nl = memchr::memchr(b'\n', input).is_some();
-    #[cfg(kani)] let has_nl = input.contains(&b'\n');
-    let (mut i, mut selections) = (0usize, Selections::new(input));
-    while let Some(rel) = next_chain_sep(input.get(i..).unwrap_or(&[]), has_nl) {
-        i += rel;
+    let (mut next_sep, mut next_nl) = (find_sep3(input, 0), find_nl(input, 0));
+    let mut selections = Selections::new(input);
+    while let Some(i) = match (next_sep, next_nl) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) } {
         let sep_len = match (input.get(i).copied(), input.get(i + 1).copied()) {
             (Some(b'&'), Some(b'&')) | (Some(b'|'), Some(b'|')) => 2,
             _ => 1,
@@ -130,7 +130,9 @@ fn scan_chained_commands(input: &[u8]) -> bool {
             _ => Place::Chain,
         };
         if !is_locale && is_command(before, rest, place) { return true; }
-        i += sep_len;
+        let next = i + sep_len;
+        if next_sep.is_some_and(|p| p < next) { next_sep = find_sep3(input, next); }
+        if next_nl.is_some_and(|p| p < next) { next_nl = find_nl(input, next); }
     }
     false
 }
@@ -271,19 +273,13 @@ fn is_locale_field(before: &[u8]) -> bool {
         && !comment.split(|&b| b == b';').any(|field| field.trim_ascii() == b"id")
 }
 
-const fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-')
-}
+const fn is_word_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-') }
 
 fn is_exec_path(tok: &[u8]) -> bool {
-    [b"/bin/".as_slice(), b"/sbin/", b"/usr/bin/", b"/usr/sbin/"]
-        .iter()
-        .any(|p| tok.get(..p.len()).is_some_and(|h| eq_ci(h, p)))
+    [b"/bin/".as_slice(), b"/sbin/", b"/usr/bin/", b"/usr/sbin/"].iter().any(|p| tok.get(..p.len()).is_some_and(|h| eq_ci(h, p)))
 }
 
-fn first_word(s: &[u8]) -> &[u8] {
-    s.split(|b| b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'<' | b'>')).next().unwrap_or(&[])
-}
+fn first_word(s: &[u8]) -> &[u8] { s.split(|b| b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'<' | b'>')).next().unwrap_or(&[]) }
 
 fn trim_bytes<'a>(mut s: &'a [u8], start: &[u8], end: &[u8]) -> &'a [u8] {
     while let Some((c, rest)) = s.split_first() && start.contains(c) { s = rest; }
@@ -291,7 +287,4 @@ fn trim_bytes<'a>(mut s: &'a [u8], start: &[u8], end: &[u8]) -> &'a [u8] {
     s
 }
 
-fn trim_hws(mut s: &[u8]) -> &[u8] {
-    while matches!(s.first(), Some(b' ' | b'\t')) { s = s.get(1..).unwrap_or(&[]); }
-    s
-}
+fn trim_hws(mut s: &[u8]) -> &[u8] { while matches!(s.first(), Some(b' ' | b'\t')) { s = s.get(1..).unwrap_or(&[]); } s }
