@@ -2,11 +2,18 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
+use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
 use ipnet::IpNet;
 
 use super::BanVerdict;
+
+/// Default shard count for per-IP lock-free CoW snapshots in [`super::BanTable`].
+pub(super) const BAN_SHARDS: usize = 16;
+
+const _: () = assert!(BAN_SHARDS.is_power_of_two());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RuleEntry {
@@ -77,13 +84,74 @@ impl Hash for dyn WorkloadKeyRef + '_ {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct BanSnapshot {
+pub(super) struct GlobalSnapshot {
     pub(super) allowlist: Arc<[IpNet]>,
     pub(super) revoked_credentials: Arc<HashMap<[u8; 32], u64>>,
-    pub(super) ip_rules: Arc<HashMap<IpAddr, RuleEntry>>,
     pub(super) cidr_rules: Arc<HashMap<IpNet, RuleEntry>>,
-    pub(super) session_rules: Arc<HashMap<(IpAddr, [u8; 16]), RuleEntry>>,
     pub(super) workload_rules: Arc<HashMap<WorkloadKey, RuleEntry>>,
-    pub(super) unbanned_ips: Arc<HashMap<IpAddr, u64>>,
     pub(super) unbanned_cidrs: Arc<HashMap<IpNet, u64>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct IpShardSnapshot {
+    pub(super) ip_rules: Arc<HashMap<IpAddr, RuleEntry>>,
+    pub(super) session_rules: Arc<HashMap<(IpAddr, [u8; 16]), RuleEntry>>,
+    pub(super) unbanned_ips: Arc<HashMap<IpAddr, u64>>,
+}
+
+/// Cache-line aligned per-IP shard preventing false sharing under concurrent ban-storms.
+#[repr(align(64))]
+#[derive(Debug)]
+pub(super) struct IpShard {
+    pub(super) state: ArcSwap<IpShardSnapshot>,
+    pub(super) write_mu: Mutex<u64>,
+}
+
+impl IpShard {
+    pub(super) fn new() -> Self {
+        Self {
+            state: ArcSwap::from_pointee(IpShardSnapshot::default()),
+            write_mu: Mutex::new(0),
+        }
+    }
+}
+
+#[inline]
+pub(super) fn ip_shard_index(canon_ip: IpAddr, mask: usize) -> usize {
+    if mask == 0 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    match canon_ip {
+        IpAddr::V4(v4) => {
+            for b in v4.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for b in v6.octets() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+/// Returns the canonical IP iff `cmd` mutates per-IP shard state (`ip_rules` / `session_rules`).
+#[inline]
+pub(super) fn target_shard_ip(cmd: &EnforcementCommand) -> Option<IpAddr> {
+    match &cmd.action {
+        EnforcementAction::DropIp { ip, .. } => Some(canonical_ip(*ip)),
+        EnforcementAction::TarpitIp { actor: ActorKey::Ip(ip) | ActorKey::Session { ip, .. }, .. } => {
+            Some(canonical_ip(*ip))
+        }
+        EnforcementAction::DropCidr { .. }
+        | EnforcementAction::TarpitCidr { .. }
+        | EnforcementAction::TarpitIp { actor: ActorKey::Workload { .. }, .. }
+        | EnforcementAction::RevokeCredential { .. }
+        | EnforcementAction::IsolateWorkload { .. }
+        | EnforcementAction::AuditOnly { .. } => None,
+    }
 }

@@ -5,6 +5,36 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.28] - 2027-01-02
+
+High-Traffic Scale Pack (`8×–16×` multi-core ban-storm & WAF storm scaling verified on Proxmox KVM), Universal Authenticated EDL / URL-Table Blocklist Feed for perimeter firewalls, and Anti-AI Red-Team Decoy Stealth Hardening.
+
+### Added
+
+- **Universal Authenticated EDL / URL-Table Blocklist Feed (`crates/haldir-core/src/edl.rs`, `crates/haldir-http/src/blocklist_feed.rs`, `crates/haldir-cli/src/{secrets,runtime,reload,sandbox}.rs`):**
+  - Added `GET` & `HEAD /_haldir/admin/blocklist.txt` serving deterministic, allowlist-safe plain-text IP/CIDR blocklists consumable by OPNsense URL Table Aliases, pfSense pfBlockerNG, MikroTik `/tool/fetch`, Palo Alto EDL, FortiGate Threat Feeds, HAProxy ACLs, and Nginx `deny` includes.
+  - Supports `?family=all|v4|v6`, `?verdict=drop|all` (defaults to `drop`, preserving `InvTarpitReachable` on upstream firewalls), `?format=plain|cidr|nginx|haproxy`, `?comments=0|1`, and `ETag` / `If-None-Match` (`304 Not Modified`) caching.
+  - Added least-privilege read-only `http.blocklist_feed_token_env` (Bearer/Basic, `{VAR}_FILE` Landlock `ABI::V5` allowlisted, live `SIGHUP` rotatable, rejected with `401` on `/_haldir/admin/unban` and `/_haldir/ingest/*`) and `http.blocklist_feed_allowed_cidrs`.
+  - Added **23rd Kani CBMC proof** (`prove_edl_never_emits_allowlisted_or_tarpit_by_default`) proving allowlisted hosts, IPv4-mapped IPv6 aliases, supernets containing allowlisted hosts, NAT session bans, and default-mode tarpit entries never appear in the EDL feed.
+- **Configurable high-traffic `waf.rate_guard_max_tracked_ips` (`1024..=131072`, default `8192`, live `SIGHUP` resizable):**
+  - Allows high-traffic sites with tens of thousands of concurrent unique IPs/minute to raise `AdaptiveRateGuard` tracking capacity without restart while preserving Kani CBMC bounded-capacity proofs across symbolic `cap`.
+
+### Performance (Proxmox KVM 16-vCPU Ryzen 9 9950X, ASLR off, BEFORE `v0.3.27` -> AFTER `v0.3.28`, `VM 906` purged cleanly)
+
+- **16-Shard Lock-Free CoW `BanTable` (`crates/haldir-enforce/src/ban_table/`):**
+  - Sharded per-IP state (`ip_rules`, `session_rules`, `unbanned_ips`) across 16 cache-line-aligned (`#[repr(align(64))]`) `ArcSwap` shards with zero nested locks and zero-delay synchronous write visibility: **16-thread ban-storm (`16k` active bans + 12 writers + 4 concurrent readers)** jumped from `36,619 -> 290,445 bans/s` (peak `302,639 bans/s`, **`7.93×` / `+693%`**).
+- **16-Shard WAF Guards (`crates/haldir-http/src/{waf_guards.rs,rate_guard.rs}`):**
+  - Sharded `waf_script_probe_guard`, `waf_not_found_probe_guard`, and `waf_login_guard` across 16 cache-line-aligned shards:
+    - **16-thread Live UDS `ScriptProbeGuard` Storm:** `22,778 -> 226,066 req/s` (peak `242,095 req/s`, **`9.92×` / `+892%`**).
+    - **16-thread Live UDS `LoginAttemptGuard` Storm:** `16,335 -> 258,921 req/s` (peak `259,087 req/s`, **`15.85×` / `+1,485%`**).
+
+### Security & Stealth
+
+- **Anti-AI Red-Team Decoy Fidelity (`crates/haldir-core/src/decoys/{vcs.rs,env.rs,credentials.rs}`):**
+  - Rendered distinct, format-faithful `.git/` sub-files (`/.git/index` binary `DIRC` v2 `application/octet-stream`, `/.git/refs/*` tip SHA-1 matching `/.git/logs/HEAD`, `/.git/packed-refs`, `/.git/objects/info/packs`, `/.git/FETCH_HEAD`, `/.git/ORIG_HEAD`, `/.git/description`, `/.git/info/exclude`) instead of falling back to `.git/config`.
+  - Varied `.env`, `.env.local`, `.env.production`, `.env.staging`, and `.env.bak` deterministically per path without cross-node boilerplate so sibling `.env*` files never collide on SHA-256 while preserving reader canary tracking.
+  - Upgraded `.htpasswd` decoy hashes from bcrypt cost `05` (`$2y$05$`) to standard cost `10` (`$2y$10$`).
+
 ## [0.3.27] - 2027-01-02
 
 Refined the compressed Action|Reaction behavioral KV pipeline based on live 7-server production telemetry: exact 1:1 `waf_detect` row emission, ~2× tighter background gzip batching, zero-PII operator hard-negative mining (`haldir bans hard-benign` + `extract-kv --hard-benign-file`), and a per-node domain-balanced fleet pull script.

@@ -102,12 +102,13 @@ async fn try_commit_reload(
 
     // Apply HTTP state (including TLS certs) first so any error fails closed without partial updates.
     let http_diff = if let Some(http_reload) = runtime.http_reload.as_ref() {
-        Some(http_reload.apply_with_all_secrets(
+        Some(http_reload.apply_with_all_secrets_and_feed(
             new_cfg.clone(),
             engine.clone(),
             secrets.ingest_secret,
             secrets.peer_secret.clone(),
             secrets.sentinel_secret,
+            secrets.blocklist_feed_token,
         )?)
     } else {
         None

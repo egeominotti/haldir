@@ -27,11 +27,7 @@ pub(crate) fn check_login_submission(
     }
     let client = ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
         .map_or(ctx.client_ip, |c| c.network());
-    let attempts = state
-        .waf_login_guard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .record(class, client, now_unix_ms());
+    let attempts = state.waf_login_guard.record(class, client, now_unix_ms());
     let limit = policy.waf.login_attempt_limit;
     if attempts <= limit {
         return None;
@@ -70,9 +66,5 @@ pub(crate) fn forget_login_attempts(state: &HttpState, network: IpNet) {
     let counted_as = ipv6_prefix_cidr_for_ip(network.network(), prefix_len)
         .filter(|prefix| prefix.contains(&network))
         .unwrap_or(network);
-    state
-        .waf_login_guard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .forget(counted_as);
+    state.waf_login_guard.forget(counted_as);
 }

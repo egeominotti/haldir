@@ -152,16 +152,37 @@ const fn slot_index(slot: u64) -> usize {
 /// It counts attempts, not failures: in `forward_auth` the answer of the backend is never seen.
 /// The two path classes are counted apart, so an app syncing over an observed path never uses up
 /// the sign-in allowance of the people behind the same address.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LoginAttemptGuard {
     enforced: HashMap<IpAddr, LoginBucket>,
     observed: HashMap<IpAddr, LoginBucket>,
+    max_tracked_ips: usize,
+}
+
+impl Default for LoginAttemptGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LoginAttemptGuard {
     /// Creates an empty guard bounded at [`MAX_LOGIN_TRACKED_IPS`] clients per path class.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            enforced: HashMap::new(),
+            observed: HashMap::new(),
+            max_tracked_ips: MAX_LOGIN_TRACKED_IPS,
+        }
+    }
+
+    /// Creates an empty guard with an explicit per-instance cap (`1..=MAX_LOGIN_TRACKED_IPS`) per
+    /// path class so sharded callers enforce the exact global bound.
+    pub fn with_max_tracked_ips(max_tracked_ips: usize) -> Self {
+        Self {
+            enforced: HashMap::new(),
+            observed: HashMap::new(),
+            max_tracked_ips: max_tracked_ips.clamp(1, MAX_LOGIN_TRACKED_IPS),
+        }
     }
 
     /// Returns the number of clients currently tracked for `class`.
@@ -174,14 +195,15 @@ impl LoginAttemptGuard {
 
     /// Records one submission and returns how many `ip` made in the window, this one included.
     pub fn record(&mut self, class: LoginPathClass, ip: IpAddr, now_ms: u64) -> u32 {
+        let max_tracked_ips = self.max_tracked_ips;
         let buckets = match class {
             LoginPathClass::Enforced => &mut self.enforced,
             LoginPathClass::ObserveOnly => &mut self.observed,
         };
         let key = canonical_ip(ip);
         let slot = now_ms / LOGIN_SLOT_MS;
-        if buckets.len() >= MAX_LOGIN_TRACKED_IPS && !buckets.contains_key(&key) {
-            make_room(buckets, slot);
+        if buckets.len() >= max_tracked_ips && !buckets.contains_key(&key) {
+            make_room(buckets, slot, max_tracked_ips);
         }
         buckets.entry(key).or_insert_with(|| LoginBucket::new(slot)).record(slot)
     }
@@ -195,9 +217,9 @@ impl LoginAttemptGuard {
 
 /// Evicts expired clients, else the one with the fewest attempts (oldest first), so a flood of
 /// one-attempt addresses cannot flush the counter of a persistent attacker.
-fn make_room(buckets: &mut HashMap<IpAddr, LoginBucket>, slot: u64) {
+fn make_room(buckets: &mut HashMap<IpAddr, LoginBucket>, slot: u64, max_tracked_ips: usize) {
     buckets.retain(|_, b| !b.is_expired(slot));
-    if buckets.len() >= MAX_LOGIN_TRACKED_IPS
+    if buckets.len() >= max_tracked_ips
         && let Some(quietest) = buckets
             .iter()
             .min_by_key(|(ip, b)| (b.total, b.newest_slot, **ip))

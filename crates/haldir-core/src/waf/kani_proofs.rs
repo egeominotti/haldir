@@ -2,8 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::actor::canonical_ip;
 use crate::canary::{POLYMORPHIC_BAIT_BUCKET_SECS, polymorphic_time_bucket};
+use crate::policy::HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS;
 
-use super::anomaly::{MAX_RATE_TRACKED_IPS, RateBucket, needs_eviction, record_rate_bucket_hit};
+use super::anomaly::{RateBucket, needs_eviction, record_rate_bucket_hit};
 use super::has_raw_or_encoded_backslash;
 use super::script_probe::{
     MAX_SCRIPT_PROBE_HASHES, MAX_SCRIPT_PROBE_IPS, SCRIPT_PROBE_WINDOW_MS, ScriptProbeBucket,
@@ -109,10 +110,12 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     assert!(record_rate_bucket_hit(&mut max_bucket, u64::MAX, u32::MAX));
     assert!(!record_rate_bucket_hit(&mut max_bucket, u64::MAX, 0));
 
+    let cap: usize = kani::any();
+    kani::assume((1..=HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS).contains(&cap));
     let tracked: usize = kani::any();
-    kani::assume(tracked <= MAX_RATE_TRACKED_IPS);
+    kani::assume(tracked <= cap);
     let key_present: bool = kani::any();
-    let post_evict = if needs_eviction(tracked, key_present) {
+    let post_evict = if needs_eviction(tracked, cap, key_present) {
         tracked - 1
     } else {
         tracked
@@ -122,7 +125,7 @@ pub fn prove_adaptive_rate_guard_zero_limit_and_no_overflow() {
     } else {
         post_evict + 1
     };
-    assert!(next_tracked <= MAX_RATE_TRACKED_IPS);
+    assert!(next_tracked <= cap);
     if limit_rpm == 0 && tracked == 0 {
         assert_eq!(next_tracked, 0);
     }
@@ -209,11 +212,13 @@ pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
     assert!(record_script_probe_hit(&mut max_bucket, h_max, u64::MAX, 6));
     assert!(usize::from(max_bucket.count) <= MAX_SCRIPT_PROBE_HASHES);
 
-    // 4. Capacity bound invariant <= MAX_SCRIPT_PROBE_IPS.
+    // 4. Capacity bound invariant <= cap <= MAX_SCRIPT_PROBE_IPS.
+    let cap: usize = kani::any();
+    kani::assume((1..=MAX_SCRIPT_PROBE_IPS).contains(&cap));
     let tracked: usize = kani::any();
-    kani::assume(tracked <= MAX_SCRIPT_PROBE_IPS);
+    kani::assume(tracked <= cap);
     let key_present: bool = kani::any();
-    let post_evict = if needs_script_probe_eviction(tracked, key_present) {
+    let post_evict = if needs_script_probe_eviction(tracked, cap, key_present) {
         tracked - 1
     } else {
         tracked
@@ -223,5 +228,5 @@ pub fn prove_script_probe_guard_bounded_no_overflow_and_dedup() {
     } else {
         post_evict + 1
     };
-    assert!(next_tracked <= MAX_SCRIPT_PROBE_IPS);
+    assert!(next_tracked <= cap);
 }

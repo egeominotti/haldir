@@ -30,7 +30,7 @@ pub(super) fn npm(story: &Story<'_>) -> String {
 /// bcrypt, as `htpasswd -B` writes it. No password belongs to these.
 pub(super) fn htpasswd(story: &Story<'_>) -> String {
     let company = story.company;
-    let line = |login: &str| format!("{login}:$2y$05${}\n", company.word(&format!("htpasswd {login}"), 53));
+    let line = |login: &str| format!("{login}:$2y$10${}\n", company.word(&format!("htpasswd {login}"), 53));
     company.people.iter().take(company.number("htpasswd users", 1, 5) as usize).map(|person| line(&person.login)).collect()
 }
 

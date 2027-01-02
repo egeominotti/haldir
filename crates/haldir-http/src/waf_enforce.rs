@@ -151,11 +151,9 @@ pub(crate) fn maybe_record_inline_404_probe(
     let probe_key = ipv6_prefix_cidr_for_ip(ctx.client_ip, policy.enforce.ipv6_prefix_ban_len)
         .map_or(ctx.client_ip, |c| c.network());
     let path_hash = script_probe_path_hash(path);
-    let exceeded = state
-        .waf_not_found_probe_guard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .check_and_record(probe_key, path_hash, now_unix_ms(), policy.waf.script_probe_threshold);
+    let exceeded = state.waf_not_found_probe_guard.check_and_record(
+        probe_key, path_hash, now_unix_ms(), policy.waf.script_probe_threshold,
+    );
     if !exceeded {
         return None;
     }

@@ -7,8 +7,8 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, Guard};
 use haldir_core::{
     ActorKey, ActorState, CanaryEngine, CanaryKind, CognitiveTarpit, DEFAULT_HTTP_API_KEY_SCOPE,
-    DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig, HttpConfig, LoginAttemptGuard, McpSessionProgress,
-    PassiveOnlySanitizer, RouterState, ScriptProbeGuard, derive_stealth_bait_prefix, format_stealth_bait_path,
+    DEFAULT_HTTP_SEMANTIC_SCOPE, HaldirConfig, HttpConfig, McpSessionProgress,
+    PassiveOnlySanitizer, RouterState, derive_stealth_bait_prefix, format_stealth_bait_path,
     format_stealth_html_comment, format_stealth_link_header, stealth_link_rel,
 };
 use haldir_enforce::{BanTable, ReleaseDesk};
@@ -29,6 +29,7 @@ use crate::persist::deterministic_canary_id;
 use crate::rate_guard::ShardedRateGuard;
 use crate::sentinel_client::SentinelHandle;
 use crate::story::Stage;
+use crate::waf_guards::{ShardedLoginAttemptGuard, ShardedScriptProbeGuard};
 use crate::waf_log::WafDetectionLog;
 
 const DEFAULT_PROXY_V2_TIMEOUT_MS: u64 = 250;
@@ -96,6 +97,7 @@ pub struct HttpServerConfig {
     pub tarpit_max_sessions: usize,
     pub peer_secret: Option<Vec<u8>>,
     pub sentinel_secret: Option<Vec<u8>>,
+    pub blocklist_feed_token: Option<Vec<u8>>,
     pub landlock_enforced: bool,
     pub release_desk: Option<ReleaseDesk>,
 }
@@ -119,6 +121,7 @@ impl HttpServerConfig {
             tarpit_max_sessions: DEFAULT_TARPIT_MAX_SESSIONS,
             peer_secret: None,
             sentinel_secret: None,
+            blocklist_feed_token: None,
             landlock_enforced: false,
             release_desk: None,
         }
@@ -128,6 +131,8 @@ impl HttpServerConfig {
     pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self { self.peer_secret = peer_secret; self }
     /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
     pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self { self.sentinel_secret = sentinel_secret; self }
+    /// Attaches the least-privilege Bearer/Basic read token for `GET /_haldir/admin/blocklist.txt`.
+    pub fn with_blocklist_feed_token(mut self, token: Option<Vec<u8>>) -> Self { self.blocklist_feed_token = token; self }
     pub fn with_memory_limit(mut self, bytes: Option<u64>) -> Self { self.memory_limit = bytes; self }
     pub fn with_memory_in_use(self, memory_in_use: Option<MemoryInUse>) -> Self { Self { memory_in_use, ..self } }
     /// Records whether Linux Landlock kernel self-sandboxing is active in this process.
@@ -154,6 +159,7 @@ pub(crate) struct HttpConfigSnapshot {
     pub(crate) ingest_secret: Arc<Option<Vec<u8>>>,
     pub(crate) peer_secret: Arc<Option<Vec<u8>>>,
     pub(crate) sentinel_secret: Arc<Option<Vec<u8>>>,
+    pub(crate) blocklist_feed_token: Arc<Option<Vec<u8>>>,
     pub(crate) peer_ml_dsa_verify_keys: Arc<Vec<Vec<u8>>>,
 }
 
@@ -219,9 +225,9 @@ pub(crate) struct HttpStateInner {
     pub(crate) mcp_sessions: Arc<Mutex<HashMap<String, mpsc::Sender<String>>>>,
     pub(crate) mcp_progress: Arc<Mutex<HashMap<String, McpSessionProgress>>>,
     pub(crate) waf_rate_guard: Arc<ShardedRateGuard>,
-    pub(crate) waf_script_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
-    pub(crate) waf_not_found_probe_guard: Arc<Mutex<ScriptProbeGuard>>,
-    pub(crate) waf_login_guard: Arc<Mutex<LoginAttemptGuard>>,
+    pub(crate) waf_script_probe_guard: Arc<ShardedScriptProbeGuard>,
+    pub(crate) waf_not_found_probe_guard: Arc<ShardedScriptProbeGuard>,
+    pub(crate) waf_login_guard: Arc<ShardedLoginAttemptGuard>,
     pub(crate) decision_counters: crate::decisions::DecisionCounters,
     pub(crate) sentinel: Option<SentinelHandle>,
     pub(crate) behavior_log: Option<BehaviorLogHandle>,

@@ -11,6 +11,15 @@ pub const MAX_WAF_INSPECT_POST_BODY_BYTES: usize = 65_536;
 /// Default per-IP L7 request-per-minute guard when the opt-in WAF is enabled.
 pub const DEFAULT_WAF_RATE_LIMIT_RPM: u32 = 120;
 
+/// Default hard cap on simultaneously tracked client IPs in `AdaptiveRateGuard`.
+pub const DEFAULT_WAF_RATE_GUARD_MAX_TRACKED_IPS: usize = 8_192;
+
+/// Minimum allowed value for `waf.rate_guard_max_tracked_ips`.
+pub const MIN_WAF_RATE_GUARD_MAX_TRACKED_IPS: usize = 1_024;
+
+/// Maximum allowed value for `waf.rate_guard_max_tracked_ips` (bounded O(1) memory on high-traffic sites).
+pub const HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS: usize = 131_072;
+
 /// Default distinct non-core script / 404 probe threshold in a 120s window (`0` disables).
 pub const DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD: u32 = 6;
 
@@ -83,6 +92,7 @@ pub struct WafConfig {
     pub protocol_anomalies: bool,
     pub inspect_post_body_bytes: usize,
     pub rate_limit_rpm: u32,
+    pub rate_guard_max_tracked_ips: usize,
     pub script_probe_threshold: u32,
     pub login_attempt_limit: u32,
     pub login_paths: Vec<String>,
@@ -109,6 +119,7 @@ impl Default for WafConfig {
             protocol_anomalies: true,
             inspect_post_body_bytes: DEFAULT_WAF_INSPECT_POST_BODY_BYTES,
             rate_limit_rpm: DEFAULT_WAF_RATE_LIMIT_RPM,
+            rate_guard_max_tracked_ips: DEFAULT_WAF_RATE_GUARD_MAX_TRACKED_IPS,
             script_probe_threshold: DEFAULT_WAF_SCRIPT_PROBE_THRESHOLD,
             login_attempt_limit: DEFAULT_WAF_LOGIN_ATTEMPT_LIMIT,
             login_paths: DEFAULT_LOGIN_PATHS.map(str::to_owned).to_vec(),
@@ -142,6 +153,14 @@ impl WafConfig {
             return Err(ConfigError::InvalidValue {
                 field: "waf.response_dlp_max_bytes",
                 reason: "must be <= 262144",
+            });
+        }
+        if !(MIN_WAF_RATE_GUARD_MAX_TRACKED_IPS..=HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS)
+            .contains(&self.rate_guard_max_tracked_ips)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "waf.rate_guard_max_tracked_ips",
+                reason: "must be within 1024..=131072",
             });
         }
         if self.script_probe_threshold > MAX_WAF_SCRIPT_PROBE_THRESHOLD {

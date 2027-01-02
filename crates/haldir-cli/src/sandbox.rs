@@ -179,8 +179,8 @@ fn collect_secret_file_ro_paths(cfg: &HaldirConfig, ro_paths: &mut Vec<PathBuf>)
         Some(cfg.canary.ingest_secret_env.as_str()), cfg.enforce.webhook_secret_env.as_deref(),
         cfg.enforce.peer_secret_env.as_deref(), cfg.enforce.cloudflare_api_token_env.as_deref(),
         cfg.enforce.crowdsec_api_key_env.as_deref(), cfg.enforce.alert_webhook_url_env.as_deref(),
-        cfg.enforce.alert_auth_header_env.as_deref(), cfg.llm.tier1_api_key_env.as_deref(),
-        cfg.llm.tier2_api_key_env.as_deref(),
+        cfg.enforce.alert_auth_header_env.as_deref(), cfg.http.blocklist_feed_token_env.as_deref(),
+        cfg.llm.tier1_api_key_env.as_deref(), cfg.llm.tier2_api_key_env.as_deref(),
     ];
     for trimmed in suffixed_vars.into_iter().filter_map(non_empty) {
         push_env_file_parent(ro_paths, &format!("{trimmed}_FILE"));

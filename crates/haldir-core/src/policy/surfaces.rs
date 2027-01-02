@@ -6,7 +6,8 @@ use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
 use super::ConfigError;
 use super::surfaces_validate::{
-    addrs_conflict, validate_tls_pair, validate_unix_socket_path, validate_upstream_header_timeout,
+    addrs_conflict, validate_blocklist_feed_token_env, validate_tls_pair,
+    validate_unix_socket_path, validate_upstream_header_timeout,
 };
 
 /// Reads networks in the form in which addresses are compared with them, without IPv4-mapped ones.
@@ -62,6 +63,9 @@ pub struct HttpConfig {
     pub enable_http3: bool,
     pub http3_listen_addr: Option<String>,
     pub enable_websocket: bool,
+    pub blocklist_feed_token_env: Option<String>,
+    #[serde(deserialize_with = "canonical_nets")]
+    pub blocklist_feed_allowed_cidrs: Vec<IpNet>,
 }
 
 impl Default for HttpConfig {
@@ -106,6 +110,8 @@ impl Default for HttpConfig {
             enable_http3: false,
             http3_listen_addr: None,
             enable_websocket: true,
+            blocklist_feed_token_env: None,
+            blocklist_feed_allowed_cidrs: Vec::new(),
         }
     }
 }
@@ -113,16 +119,10 @@ impl Default for HttpConfig {
 impl HttpConfig {
     pub(super) fn validate(&self) -> Result<(), ConfigError> {
         if self.listen_addr.trim().is_empty() {
-            return Err(ConfigError::InvalidValue {
-                field: "http.listen_addr",
-                reason: "must not be empty",
-            });
+            return Err(ConfigError::InvalidValue { field: "http.listen_addr", reason: "must not be empty" });
         }
         if self.admin_listen_addr.trim().is_empty() {
-            return Err(ConfigError::InvalidValue {
-                field: "http.admin_listen_addr",
-                reason: "must not be empty",
-            });
+            return Err(ConfigError::InvalidValue { field: "http.admin_listen_addr", reason: "must not be empty" });
         }
         if let Some(check_addr) = &self.check_listen_addr {
             let trimmed = check_addr.trim();
@@ -291,6 +291,7 @@ impl HttpConfig {
                 reason: "requires both http.tls_cert_path and http.tls_key_path",
             });
         }
+        validate_blocklist_feed_token_env(self.blocklist_feed_token_env.as_deref())?;
         Ok(())
     }
 }

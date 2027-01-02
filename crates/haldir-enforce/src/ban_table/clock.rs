@@ -9,18 +9,30 @@ impl BanTable {
     /// there again. Lets them last for their own time from `now_ms` on, and returns how many. Unbans
     /// from that time are dated to `now_ms`: they would keep new bans out.
     pub fn correct_future_dates(&self, now_ms: u64, latest_ms: u64) -> usize {
-        let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut next = (**self.state.load()).clone();
-        let bans = correct_rules(&mut next.ip_rules, now_ms, latest_ms)
-            + correct_rules(&mut next.cidr_rules, now_ms, latest_ms)
-            + correct_rules(&mut next.session_rules, now_ms, latest_ms)
-            + correct_rules(&mut next.workload_rules, now_ms, latest_ms);
-        let unbans = correct_unbans(&mut next.unbanned_ips, now_ms, latest_ms)
-            + correct_unbans(&mut next.unbanned_cidrs, now_ms, latest_ms);
-        if bans + unbans > 0 {
-            self.state.store(Arc::new(next));
+        let mut total_bans = 0usize;
+        {
+            let _write_guard = self.global_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = (**self.global.load()).clone();
+            let bans = correct_rules(&mut next.cidr_rules, now_ms, latest_ms)
+                + correct_rules(&mut next.workload_rules, now_ms, latest_ms);
+            let unbans = correct_unbans(&mut next.unbanned_cidrs, now_ms, latest_ms);
+            if bans + unbans > 0 {
+                self.global.store(Arc::new(next));
+            }
+            total_bans += bans;
         }
-        bans
+        for shard in self.shards.iter() {
+            let _write_guard = shard.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = (**shard.state.load()).clone();
+            let bans = correct_rules(&mut next.ip_rules, now_ms, latest_ms)
+                + correct_rules(&mut next.session_rules, now_ms, latest_ms);
+            let unbans = correct_unbans(&mut next.unbanned_ips, now_ms, latest_ms);
+            if bans + unbans > 0 {
+                shard.state.store(Arc::new(next));
+            }
+            total_bans += bans;
+        }
+        total_bans
     }
 }
 

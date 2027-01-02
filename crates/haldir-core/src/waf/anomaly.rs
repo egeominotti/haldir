@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::actor::canonical_ip;
+use crate::policy::HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS;
 
 use super::{WafFinding, WafFindingKind, WafRequestView};
 
-/// Hard cap on simultaneously tracked client IPs in [`AdaptiveRateGuard`].
+/// Default hard cap on simultaneously tracked client IPs in [`AdaptiveRateGuard`].
 pub const MAX_RATE_TRACKED_IPS: usize = 8192;
 
 const RATE_WINDOW_MS: u64 = 60_000;
@@ -182,8 +183,8 @@ pub(super) const fn is_window_over(start_ms: u64, now_ms: u64, length_ms: u64) -
 
 /// Returns `true` when inserting an untracked canonical IP must evict an existing bucket first.
 #[cfg(kani)]
-pub(super) const fn needs_eviction(tracked_ips: usize, key_present: bool) -> bool {
-    !key_present && tracked_ips >= MAX_RATE_TRACKED_IPS
+pub(super) const fn needs_eviction(tracked_ips: usize, max_tracked_ips: usize, key_present: bool) -> bool {
+    !key_present && tracked_ips >= max_tracked_ips
 }
 
 /// Pure Sans-IO sliding-window step invoked directly by [`AdaptiveRateGuard::check_and_record`].
@@ -230,12 +231,27 @@ impl AdaptiveRateGuard {
         Self { buckets: HashMap::new(), max_tracked_ips: MAX_RATE_TRACKED_IPS }
     }
 
-    /// Creates an empty rate guard with an explicit per-instance cap (`1..=MAX_RATE_TRACKED_IPS`),
-    /// allowing sharded callers to enforce the exact [`MAX_RATE_TRACKED_IPS`] global bound.
+    /// Creates an empty rate guard with an explicit per-instance cap
+    /// (`1..=HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS`), allowing sharded high-traffic callers to
+    /// enforce the exact configured global bound.
     pub fn with_max_tracked_ips(max_tracked_ips: usize) -> Self {
         Self {
             buckets: HashMap::new(),
-            max_tracked_ips: max_tracked_ips.clamp(1, MAX_RATE_TRACKED_IPS),
+            max_tracked_ips: max_tracked_ips.clamp(1, HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS),
+        }
+    }
+
+    /// Updates the tracked-IP cap live (e.g. on `SIGHUP`), evicting expired or oldest buckets if
+    /// the new cap is smaller than the currently tracked count.
+    pub fn set_max_tracked_ips(&mut self, max_tracked_ips: usize, now_ms: u64) {
+        self.max_tracked_ips = max_tracked_ips.clamp(1, HARD_MAX_WAF_RATE_GUARD_MAX_TRACKED_IPS);
+        if self.buckets.len() > self.max_tracked_ips {
+            let expire_after = RATE_WINDOW_MS.saturating_mul(2);
+            self.buckets.retain(|_, b| !is_window_over(b.window_start_ms, now_ms, expire_after));
+            while self.buckets.len() > self.max_tracked_ips {
+                let Some(oldest) = self.buckets.iter().min_by_key(|(ip, b)| (b.window_start_ms, *ip)).map(|(ip, _)| *ip) else { break };
+                self.buckets.remove(&oldest);
+            }
         }
     }
 

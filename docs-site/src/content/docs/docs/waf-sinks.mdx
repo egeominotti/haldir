@@ -18,7 +18,7 @@ This page covers how Haldir works with the rest of your stack: it takes alerts i
 | [WAF bridge](#waf-bridge) | Your existing WAF (Coraza, ModSecurity, Cloudflare) reports an attacker, and Haldir traps them in the maze (its endless graph of fake pages) instead of a `403`. | Send signed alerts to the admin listener. |
 | [Exploit traps](#exploit-traps) | Obvious exploit probes (Log4Shell, `/.env`, cloud metadata) get a convincing fake answer with canaries in it. | `http.exploit_traps = true` |
 | [Kernel and firewall bans](#xdp-tetragon) | Banned addresses are dropped by Linux XDP, nftables or pf before they reach any app. Tetragon reports file and process events from the kernel. | `[enforce]` and `[tetragon]` |
-| [Ban sinks](#outbox-sinks) | Bans are copied to Cloudflare Lists, CrowdSec, other Haldir nodes, and chat or SIEM webhooks. | `[enforce]` keys per sink |
+| [Ban sinks](#outbox-sinks) | Bans are copied to Cloudflare Lists, CrowdSec, other Haldir nodes, chat/SIEM webhooks, and an authenticated EDL / URL-Table blocklist feed for OPNsense, pfSense, MikroTik, Palo Alto, FortiGate, HAProxy, and Nginx. | `[enforce]` / `[http]` keys |
 | [SIEM logging](#siem-logging) | One flat JSON line per event, ready for Vector, Fluent Bit, Filebeat or Promtail, with built-in rotation. | `[observability]` |
 
 Want detection inside Haldir with no external WAF at all? See the [Zero-Rule WAF](../zero-rule-waf/). Every key named here is also in the [configuration reference](../configuration/).
@@ -387,6 +387,29 @@ peer_client_key_path = "/var/lib/haldir/peer-node.key"
 peer_timeout_ms = 3000
 peer_anti_entropy_secs = 300                            # boot-time + periodic anti-entropy ban snapshot sync (0 disables)
 peer_self_heal_dead_letters = true                      # auto-requeue unexpired dead-letters when offline peers recover
+```
+  </TabItem>
+  <TabItem label="EDL / Perimeter Feed">
+Serves a deterministic, allowlist-safe plain-text IP/CIDR blocklist on `GET` and `HEAD /_haldir/admin/blocklist.txt` (on `http.admin_listen_addr`) with `ETag` / `If-None-Match` (`304 Not Modified`) caching — ready for **OPNsense URL Table Aliases**, **pfSense pfBlockerNG**, **MikroTik `/tool/fetch`**, **Palo Alto EDL**, **FortiGate Threat Feeds**, **HAProxy ACLs**, and **Nginx `deny` includes**.
+
+- **Safety guarantees:** allowlisted IPs, IPv4-mapped IPv6 aliases, banned supernets containing any allowlisted IP, and NAT-isolated session bans are strictly excluded. By default (`?verdict=drop`) tarpitted AI agents are excluded too, preserving `InvTarpitReachable` on upstream firewalls; pass `?verdict=all` only if you want upstream L3/L4 drop of tarpitted IPs as well.
+- **Query parameters:** `?family=all|v4|v6` (default `all`), `?verdict=drop|all` (default `drop`), `?format=plain|cidr|nginx|haproxy` (default `plain`), `?comments=0|1` (default `0`). Unknown or malformed values fail closed with `400`.
+- **Least-privilege authentication:** configure `http.blocklist_feed_token_env` (supports `<NAME>_FILE` inside Linux Landlock `ABI::V5` and rotates live on `SIGHUP`) to authenticate perimeter pullers with `Authorization: Bearer <token>` or `Authorization: Basic` (`<any-user>:<token>`). This read-only token is rejected (`401`) on `/_haldir/admin/unban`, `/_haldir/admin/bans`, and `/_haldir/ingest/*`. Optionally restrict non-loopback pullers with `http.blocklist_feed_allowed_cidrs`.
+
+```toml title="haldir.toml (authenticated EDL / URL-Table blocklist feed)"
+[http]
+admin_listen_addr = "10.0.0.10:9090" # private management / WireGuard / Tailscale interface
+blocklist_feed_token_env = "HALDIR_BLOCKLIST_FEED_TOKEN"
+blocklist_feed_allowed_cidrs = ["10.0.0.1/32"] # OPNsense / pfSense / MikroTik management IP
+```
+
+```bash title="Pull IPv4 CIDR feed (OPNsense / pfSense / MikroTik / FortiGate) with ETag caching"
+curl -fsS -H "Authorization: Bearer $HALDIR_BLOCKLIST_FEED_TOKEN" \
+  "http://10.0.0.10:9090/_haldir/admin/blocklist.txt?family=v4&format=cidr"
+
+# Nginx include snippet
+curl -fsS -H "Authorization: Bearer $HALDIR_BLOCKLIST_FEED_TOKEN" \
+  "http://10.0.0.10:9090/_haldir/admin/blocklist.txt?format=nginx" > /etc/nginx/haldir-deny.conf
 ```
   </TabItem>
   <TabItem label="Alerts & SIEM">

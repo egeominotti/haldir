@@ -30,6 +30,7 @@ pub struct LoadedSecrets {
     pub(crate) webhook_secret: Option<Vec<u8>>,
     pub(crate) peer_secret: Option<Vec<u8>>,
     pub(crate) sentinel_secret: Option<Vec<u8>>,
+    pub(crate) blocklist_feed_token: Option<Vec<u8>>,
     pub(crate) ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
 }
 
@@ -42,6 +43,7 @@ impl fmt::Debug for LoadedSecrets {
             .field("webhook_secret", &self.webhook_secret.as_ref().map(|_| "<redacted>"))
             .field("peer_secret", &self.peer_secret.as_ref().map(|_| "<redacted>"))
             .field("sentinel_secret", &self.sentinel_secret.as_ref().map(|_| "<redacted>"))
+            .field("blocklist_feed_token", &self.blocklist_feed_token.as_ref().map(|_| "<redacted>"))
             .field("ml_dsa_keypair", &self.ml_dsa_keypair)
             .finish()
     }
@@ -53,20 +55,12 @@ impl LoadedSecrets {
         keyring: KeyRing, node_secret: [u8; 32], ingest_secret: Option<Vec<u8>>,
         webhook_secret: Option<Vec<u8>>, ml_dsa_keypair: Option<Arc<PqSigningKeyPair>>,
     ) -> Self {
-        Self { keyring, node_secret, ingest_secret, webhook_secret, peer_secret: None, sentinel_secret: None, ml_dsa_keypair }
+        Self { keyring, node_secret, ingest_secret, webhook_secret, peer_secret: None, sentinel_secret: None, blocklist_feed_token: None, ml_dsa_keypair }
     }
 
-    /// Attaches the shared HMAC-v2 secret authenticating peer-to-peer threat federation.
-    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self {
-        self.peer_secret = peer_secret;
-        self
-    }
-
-    /// Attaches the shared BLAKE3 MAC secret authenticating `haldir-sentinel` verdicts.
-    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self {
-        self.sentinel_secret = sentinel_secret;
-        self
-    }
+    pub fn with_peer_secret(mut self, peer_secret: Option<Vec<u8>>) -> Self { self.peer_secret = peer_secret; self }
+    pub fn with_sentinel_secret(mut self, sentinel_secret: Option<Vec<u8>>) -> Self { self.sentinel_secret = sentinel_secret; self }
+    pub fn with_blocklist_feed_token(mut self, token: Option<Vec<u8>>) -> Self { self.blocklist_feed_token = token; self }
 }
 
 /// Resolves the active canary keyring and node secret from `*_env`, `*_FILE`, or `<data_dir>/haldir-node.key`.
@@ -138,11 +132,19 @@ pub fn load_secrets_for_config(cfg: &HaldirConfig) -> Result<LoadedSecrets, CliE
     if (!cfg.enforce.peer_urls.is_empty() || cfg.http.peer_listen_addr.is_some()) && peer_secret.is_none() {
         return Err(CliError::Secret("peer federation is configured without a readable enforce.peer_secret_env, *_FILE, or <data_dir>/haldir-peer.key".to_owned()));
     }
+    let blocklist_feed_token = match cfg.http.blocklist_feed_token_env.as_deref() {
+        Some(var_name) => match read_env_or_file(var_name)? {
+            Some(tok) => Some(tok.into_bytes()),
+            None => return Err(CliError::Secret(format!("http.blocklist_feed_token_env `{var_name}` (or `{var_name}_FILE`) is not set"))),
+        },
+        None => None,
+    };
     let ml_dsa_keypair = load_ml_dsa_keypair(&data_dir)?;
     let sentinel_secret = load_sentinel_secret(cfg, &data_dir)?;
     Ok(LoadedSecrets::from_parts(keyring, node_secret, ingest_secret, webhook_secret, ml_dsa_keypair)
         .with_peer_secret(peer_secret)
-        .with_sentinel_secret(sentinel_secret))
+        .with_sentinel_secret(sentinel_secret)
+        .with_blocklist_feed_token(blocklist_feed_token))
 }
 
 pub(crate) fn sqlite_data_dir(sqlite_path: &str) -> PathBuf {

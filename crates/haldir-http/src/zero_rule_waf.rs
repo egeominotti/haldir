@@ -250,16 +250,12 @@ fn detect_waf_finding_pairs(
             script_probe_slot(path, None).and_then(|_| script_probe_slot(path, wp_cookie()))
         };
         if let Some(slot) = slot {
-            let exceeded = state
-                .waf_script_probe_guard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .check_and_record(
-                    client_net(policy, ctx.client_ip),
-                    slot,
-                    now_ms,
-                    policy.waf.script_probe_threshold,
-                );
+            let exceeded = state.waf_script_probe_guard.check_and_record(
+                client_net(policy, ctx.client_ip),
+                slot,
+                now_ms,
+                policy.waf.script_probe_threshold,
+            );
             if exceeded {
                 return Some(WafFinding {
                     kind: WafFindingKind::ScriptProbeFlood,

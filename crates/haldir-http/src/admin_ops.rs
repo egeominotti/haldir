@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::admin_guard::{has_json_content_type, verify_admin_read_auth, verify_signed_post_hmac};
+use crate::blocklist_feed::handle_blocklist_feed;
 use crate::http_guards::{body_read_error_response, read_bounded_body};
 use crate::ingest::handle_ingest_canary_trip;
 use crate::peer_guard::is_peer_address_allowed;
@@ -50,6 +51,10 @@ pub(crate) fn mount_control_admin_routes(
         .route("/_haldir/ingest/canary-trip", post(handle_ingest_canary_trip))
         .route("/_haldir/ingest/waf-alert", post(handle_waf_alert))
         .route("/_haldir/admin/bans", get(handle_admin_bans))
+        .route(
+            "/_haldir/admin/blocklist.txt",
+            get(handle_blocklist_feed).head(handle_blocklist_feed),
+        )
         .route("/_haldir/admin/unban", post(handle_admin_unban))
         .route("/_haldir/admin/bait-snippet", get(handle_admin_bait_snippet))
         .route("/metrics", get(handle_metrics));

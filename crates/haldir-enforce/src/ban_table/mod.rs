@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use haldir_core::{ActorKey, EnforcementCommand, OffenseLedger, canonical_ip};
@@ -20,13 +21,16 @@ mod outcome;
 mod prefixes;
 mod types;
 mod unban;
+mod write;
 
 pub use {ops::ActiveBanInfo, outcome::ApplyOutcome, unban::RemainingBans};
 pub(crate) use ops::{canonicalize_net, is_allowlisted, is_prefix_exempt};
-use apply::apply_to_snapshot;
+#[cfg(test)]
+use ops::prune_expired_shard;
 use prefixes::active_cidr_verdict;
-use ops::{crossed_prune_interval, prune_expired, reserve_batch_maps};
-use types::{BanSnapshot, RuleEntry, WorkloadKey, WorkloadKeyRef, WorkloadLookup};
+use types::{
+    BAN_SHARDS, GlobalSnapshot, IpShard, RuleEntry, WorkloadKeyRef, WorkloadLookup, ip_shard_index,
+};
 
 /// Default hard cap on tracked rules per table (`ip_rules`, `session_rules`, `workload_rules`).
 pub const DEFAULT_MAX_BAN_ENTRIES: usize = 65_536;
@@ -39,18 +43,15 @@ pub enum BanVerdict {
     Tarpit,
 }
 
-/// Lock-free enforcement state table backed by [`ArcSwap`] for O(1) hot-path reads.
-///
-/// Guarantees:
-/// - `allowlist_cidrs` (after IPv4-mapped IPv6 canonicalization) ALWAYS takes precedence
-///   over blocks, tarpits, workload isolation, and revoked credentials.
-/// - `RevokeCredential` blocks matching `token_hash` from ANY non-allowlisted IP.
-/// - Mid-epoch `TarpitIp` replaces an earlier `DropIp` for the same IP or session.
-/// - Expired entries (`now_ms >= expires_at_ms`) return [`BanVerdict::Allow`].
+/// Lock-free enforcement state table backed by 16 per-IP [`ArcSwap`] shards + a global snapshot
+/// for O(1) hot-path reads and 16x concurrent CoW write scaling under ban-storms.
 #[derive(Debug)]
 pub struct BanTable {
-    state: ArcSwap<BanSnapshot>,
-    write_mu: Mutex<u64>,
+    global: ArcSwap<GlobalSnapshot>,
+    global_mu: Mutex<u64>,
+    shards: Box<[IpShard]>,
+    shard_mask: usize,
+    shard_max_entries: usize,
     offenses: Mutex<OffenseLedger>,
     event_shares: EventShares,
     max_entries: usize,
@@ -62,195 +63,149 @@ impl BanTable {
         Self::with_max_entries(allowlist, DEFAULT_MAX_BAN_ENTRIES)
     }
 
-    /// Creates an empty [`BanTable`] with an explicit hard entry cap (clamped to >= 1) applied
-    /// independently to `ip_rules`, `session_rules`, `workload_rules`, `revoked_credentials`,
-    /// and `unbanned_ips` so IP floods never evict credential revocations.
+    /// Creates an empty [`BanTable`] with an explicit hard entry cap (clamped to >= 1).
     pub fn with_max_entries(allowlist: Vec<IpNet>, max_entries: usize) -> Self {
+        let max_entries = max_entries.max(1);
+        let shard_count = if max_entries >= BAN_SHARDS { BAN_SHARDS } else { 1 };
+        let shard_max_entries = (max_entries / shard_count).max(1);
         let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
-        let snapshot = BanSnapshot {
+        let global = GlobalSnapshot {
             allowlist: Arc::from(normalized),
             revoked_credentials: Arc::new(HashMap::new()),
-            ip_rules: Arc::new(HashMap::new()),
             cidr_rules: Arc::new(HashMap::new()),
-            session_rules: Arc::new(HashMap::new()),
             workload_rules: Arc::new(HashMap::new()),
-            unbanned_ips: Arc::new(HashMap::new()),
             unbanned_cidrs: Arc::new(HashMap::new()),
         };
+        let shards: Vec<IpShard> = (0..shard_count).map(|_| IpShard::new()).collect();
         Self {
-            state: ArcSwap::from_pointee(snapshot),
-            write_mu: Mutex::new(0),
+            global: ArcSwap::from_pointee(global),
+            global_mu: Mutex::new(0),
+            shards: shards.into_boxed_slice(),
+            shard_mask: shard_count - 1,
+            shard_max_entries,
             offenses: Mutex::new(OffenseLedger::new(max_entries)),
             event_shares: EventShares::default(),
-            max_entries: max_entries.max(1),
+            max_entries,
         }
     }
 
+    /// Number of lock-free per-IP CoW shards backing this table (`16` for production caps).
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[inline]
+    pub(super) fn shard_idx(&self, canon_ip: IpAddr) -> usize {
+        ip_shard_index(canon_ip, self.shard_mask)
+    }
+
+    #[inline]
+    fn shard_for(&self, canon_ip: IpAddr) -> &IpShard {
+        &self.shards[self.shard_idx(canon_ip)]
+    }
+
     /// Evaluates the active enforcement verdict for `actor` and optional `credential_hash`.
-    ///
-    /// Checks the allowlist FIRST before any credential revocation, session rule, workload
-    /// isolation rule, or IP rule.
     pub fn check(&self, actor: &ActorKey, credential_hash: Option<[u8; 32]>, now_ms: u64) -> BanVerdict {
         self.check_with_credential_fn(actor, || credential_hash, now_ms)
     }
 
-    /// Evaluates the active enforcement verdict for `actor`, lazily invoking `cred_fn` ONLY when
-    /// `actor` is not allowlisted AND the same lock-free snapshot contains at least one revoked
-    /// credential (zero TOCTOU).
-    pub fn check_with_credential_fn(&self, actor: &ActorKey, cred_fn: impl FnOnce() -> Option<[u8; 32]>, now_ms: u64) -> BanVerdict {
+    /// Evaluates the active enforcement verdict lazily computing `cred_fn` only when needed.
+    pub fn check_with_credential_fn(
+        &self, actor: &ActorKey, cred_fn: impl FnOnce() -> Option<[u8; 32]>, now_ms: u64,
+    ) -> BanVerdict {
         self.check_with_credentials_fn(actor, || cred_fn().into_iter(), now_ms)
     }
 
-    /// Like [`Self::check_with_credentials_fn`], lazily computing `session_fp` ONLY when
-    /// `use_session` is true AND the lock-free snapshot holds at least one active session rule.
+    /// Hot-path check lazily computing `session_fp` and credential hashes only when non-empty.
     pub fn check_ip_or_session_lazy<F, C, I>(
-        &self, ip: std::net::IpAddr, use_session: bool, session_fp: F, creds_fn: C, now_ms: u64,
+        &self, ip: IpAddr, use_session: bool, session_fp: F, creds_fn: C, now_ms: u64,
     ) -> BanVerdict
-    where F: FnOnce() -> [u8; 16], C: FnOnce() -> I, I: IntoIterator<Item = [u8; 32]> {
-        let snapshot = self.state.load();
-        if is_allowlisted(&snapshot.allowlist, ip) { return BanVerdict::Allow; }
-        if !snapshot.revoked_credentials.is_empty()
-            && creds_fn().into_iter().any(|h| snapshot.revoked_credentials.get(&h).is_some_and(|&exp| now_ms < exp))
+    where
+        F: FnOnce() -> [u8; 16],
+        C: FnOnce() -> I,
+        I: IntoIterator<Item = [u8; 32]>,
+    {
+        let global = self.global.load();
+        if is_allowlisted(&global.allowlist, ip) {
+            return BanVerdict::Allow;
+        }
+        if !global.revoked_credentials.is_empty()
+            && creds_fn().into_iter().any(|h| global.revoked_credentials.get(&h).is_some_and(|&exp| now_ms < exp))
         {
             return BanVerdict::Drop;
         }
         let canon = canonical_ip(ip);
-        if use_session && !snapshot.session_rules.is_empty()
-            && let Some(v) = active_verdict(snapshot.session_rules.get(&(canon, session_fp())), now_ms)
+        let shard = self.shard_for(canon).state.load();
+        if use_session
+            && !shard.session_rules.is_empty()
+            && let Some(v) = active_verdict(shard.session_rules.get(&(canon, session_fp())), now_ms)
         {
             return v;
         }
-        active_verdict(snapshot.ip_rules.get(&canon), now_ms)
-            .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
-            .unwrap_or(BanVerdict::Allow)
+        if !shard.ip_rules.is_empty()
+            && let Some(v) = active_verdict(shard.ip_rules.get(&canon), now_ms)
+        {
+            return v;
+        }
+        if !global.cidr_rules.is_empty()
+            && let Some(v) = active_cidr_verdict(&global.cidr_rules, canon, now_ms)
+        {
+            return v;
+        }
+        BanVerdict::Allow
     }
 
-    /// Evaluates the active enforcement verdict for `actor`, lazily inspecting every candidate
-    /// credential hash returned by `creds_fn` ONLY when `actor` is not allowlisted AND the same
-    /// lock-free snapshot contains at least one revoked credential (zero TOCTOU).
-    pub fn check_with_credentials_fn<F, I>(
-        &self,
-        actor: &ActorKey,
-        creds_fn: F,
-        now_ms: u64,
-    ) -> BanVerdict
+    /// Evaluates the active enforcement verdict across IP, session, workload, CIDR, and revoked creds.
+    pub fn check_with_credentials_fn<F, I>(&self, actor: &ActorKey, creds_fn: F, now_ms: u64) -> BanVerdict
     where
         F: FnOnce() -> I,
         I: IntoIterator<Item = [u8; 32]>,
     {
-        let snapshot = self.state.load();
-
-        if let Some(ip) = actor.ip()
-            && is_allowlisted(&snapshot.allowlist, ip)
-        {
+        let global = self.global.load();
+        if let Some(ip) = actor.ip() && is_allowlisted(&global.allowlist, ip) {
             return BanVerdict::Allow;
         }
-
-        if !snapshot.revoked_credentials.is_empty() {
+        if !global.revoked_credentials.is_empty() {
             for hash in creds_fn() {
-                if let Some(&expires_at_ms) = snapshot.revoked_credentials.get(&hash)
-                    && now_ms < expires_at_ms
-                {
+                if global.revoked_credentials.get(&hash).is_some_and(|&exp| now_ms < exp) {
                     return BanVerdict::Drop;
                 }
             }
         }
-
         match actor {
             ActorKey::Ip(ip) => {
                 let canon = canonical_ip(*ip);
-                active_verdict(snapshot.ip_rules.get(&canon), now_ms)
-                    .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+                let shard = self.shard_for(canon).state.load();
+                active_verdict(shard.ip_rules.get(&canon), now_ms)
+                    .or_else(|| active_cidr_verdict(&global.cidr_rules, canon, now_ms))
                     .unwrap_or(BanVerdict::Allow)
             }
             ActorKey::Session { ip, fingerprint } => {
                 let canon = canonical_ip(*ip);
-                if let Some(verdict) =
-                    active_verdict(snapshot.session_rules.get(&(canon, *fingerprint)), now_ms)
-                {
-                    return verdict;
-                }
-                active_verdict(snapshot.ip_rules.get(&canon), now_ms)
-                    .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+                let shard = self.shard_for(canon).state.load();
+                active_verdict(shard.session_rules.get(&(canon, *fingerprint)), now_ms)
+                    .or_else(|| active_verdict(shard.ip_rules.get(&canon), now_ms))
+                    .or_else(|| active_cidr_verdict(&global.cidr_rules, canon, now_ms))
                     .unwrap_or(BanVerdict::Allow)
             }
-            ActorKey::Workload {
-                cluster,
-                namespace,
-                pod,
-                pod_ip,
-            } => {
-                if !snapshot.workload_rules.is_empty() {
+            ActorKey::Workload { cluster, namespace, pod, pod_ip } => {
+                if !global.workload_rules.is_empty() {
                     let lookup = WorkloadLookup(cluster, namespace, pod);
                     let lookup_ref: &dyn WorkloadKeyRef = &lookup;
-                    if let Some(verdict) =
-                        active_verdict(snapshot.workload_rules.get(lookup_ref), now_ms)
-                    {
-                        return verdict;
+                    if let Some(v) = active_verdict(global.workload_rules.get(lookup_ref), now_ms) {
+                        return v;
                     }
                 }
                 if let Some(ip) = pod_ip {
                     let canon = canonical_ip(*ip);
-                    return active_verdict(snapshot.ip_rules.get(&canon), now_ms)
-                        .or_else(|| active_cidr_verdict(&snapshot.cidr_rules, canon, now_ms))
+                    let shard = self.shard_for(canon).state.load();
+                    return active_verdict(shard.ip_rules.get(&canon), now_ms)
+                        .or_else(|| active_cidr_verdict(&global.cidr_rules, canon, now_ms))
                         .unwrap_or(BanVerdict::Allow);
                 }
                 BanVerdict::Allow
             }
         }
-    }
-
-    /// Atomically applies `cmd` under a single-writer lock while keeping [`BanTable::check`]
-    /// 100% lock-free via `ArcSwap::load()`, pruning periodically or on table capacity pressure.
-    /// The returned [`ApplyOutcome`] tells a caller that also saves the command whether to.
-    pub fn apply(&self, cmd: &EnforcementCommand, now_ms: u64) -> ApplyOutcome {
-        self.apply_all(std::slice::from_ref(cmd), now_ms)
-    }
-
-    /// Atomically applies every command in `cmds` under a single write lock, cloning each mutated
-    /// inner map at most once across the entire batch and publishing a single `ArcSwap` snapshot.
-    pub fn apply_batch(&self, cmds: &[EnforcementCommand], now_ms: u64) {
-        self.apply_all(cmds, now_ms);
-    }
-
-    /// Applies `cmds` and returns the outcome of the last one.
-    fn apply_all(&self, cmds: &[EnforcementCommand], now_ms: u64) -> ApplyOutcome {
-        let mut outcome = ApplyOutcome::Unchanged;
-        if cmds.is_empty() { return outcome; }
-        let mut applies = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let prev = *applies;
-        let count = u64::try_from(cmds.len()).unwrap_or(u64::MAX);
-        *applies = prev.wrapping_add(count);
-
-        let current = self.state.load();
-        let mut next = (**current).clone();
-        let mut changed = false;
-        if crossed_prune_interval(prev, count) {
-            changed |= prune_expired(&mut next, now_ms);
-        }
-        if cmds.len() >= 16 {
-            reserve_batch_maps(&mut next, cmds, now_ms, self.max_entries);
-        }
-        for cmd in cmds {
-            let applied = apply_to_snapshot(&mut next, cmd, now_ms, self.max_entries);
-            changed |= applied;
-            outcome = ApplyOutcome::of(applied, &next, cmd);
-        }
-        if changed {
-            self.state.store(Arc::new(next));
-        }
-        outcome
-    }
-
-    /// Atomically replaces `allowlist_cidrs` (canonicalizing IPv4-mapped IPv6 CIDRs) while
-    /// preserving all existing IP, session, workload, and credential rules in O(1).
-    pub fn replace_allowlist(&self, allowlist: Vec<IpNet>) {
-        let _write_guard = self.write_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        let normalized: Vec<IpNet> = allowlist.into_iter().map(canonicalize_net).collect();
-        let current = self.state.load();
-        let mut next = (**current).clone();
-        next.allowlist = Arc::from(normalized);
-        self.state.store(Arc::new(next));
     }
 }
 
@@ -261,29 +216,19 @@ pub struct LocalBanEnforcer {
 }
 
 impl LocalBanEnforcer {
-    /// Wraps an existing [`BanTable`] so outbox commands update hot-path state.
     pub fn new(table: Arc<BanTable>) -> Self {
         Self { table }
     }
 }
 
 impl Enforcer for LocalBanEnforcer {
-    fn name(&self) -> &'static str {
-        "local_ban"
-    }
-
-    fn execute<'a>(
-        &'a self,
-        cmd: &'a EnforcementCommand,
-    ) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
+    fn name(&self) -> &'static str { "local_ban" }
+    fn execute<'a>(&'a self, cmd: &'a EnforcementCommand) -> Pin<Box<dyn Future<Output = Result<(), EnforceError>> + Send + 'a>> {
         Box::pin(async move {
-            // Anchor pruning and expiry to `cmd.created_at_ms` so synthetic/replayed commands
-            // are evaluated consistently regardless of wall-clock drift.
             self.table.apply(cmd, cmd.created_at_ms);
             Ok(())
         })
     }
-
     fn repeats_on_retry(&self) -> bool { true }
 }
 

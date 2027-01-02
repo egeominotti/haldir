@@ -9,6 +9,7 @@ mod company;
 pub mod correlator;
 mod correlator_classify;
 pub mod decoys;
+pub mod edl;
 pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
@@ -68,6 +69,10 @@ pub use decoys::mcp::{
     MCP_BAIT_TOOL_NAMES, MCP_DECOY_RESOURCES, McpAnswer, McpCall, McpSdk, McpServer, McpSessionProgress, McpThing, McpTool, McpWord,
 };
 pub use decoys::{Story, render_exploit_decoy};
+pub use edl::{
+    EdlEntry, EdlFamily, EdlFormat, EdlQuery, EdlVerdictFilter, edl_entry_permitted,
+    render_edl_feed,
+};
 pub use haldir_sentinel_proto::behavior_kv::{
     BEHAVIOR_IP_HASH_MASK, BEHAVIOR_KV_VERSION, BehaviorKvError, BehaviorKvRecord,
     BehaviorReaction, BehaviorSessionTracker, BehaviorSurface, MAX_BEHAVIOR_KV_LINE_BYTES,

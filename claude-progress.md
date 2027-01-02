@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## High-Traffic Scale Pack, Universal EDL Blocklist Feed & Anti-AI Decoy Fidelity (`v0.3.28`)
+
+Implemented and verified back-to-back BEFORE (`v0.3.27`) vs AFTER (`v0.3.28`) on ephemeral 16-vCPU Proxmox KVM Linux `6.12.124` (`VM 906` destroyed `--purge`):
+
+- **16-Shard Lock-Free CoW `BanTable` (`crates/haldir-enforce/src/ban_table/`):** Sharded `ip_rules`, `session_rules`, and `unbanned_ips` across 16 `#[repr(align(64))]` `ArcSwap` shards with zero nested locks and zero-delay synchronous writes (`36,619 -> 290,445 bans/s`, **`7.93×`** under 16-thread ban-storm with `16k` preloaded bans).
+- **16-Shard WAF Guards + Configurable `waf.rate_guard_max_tracked_ips` (`crates/haldir-core/src/waf/`, `crates/haldir-http/src/{waf_guards.rs,rate_guard.rs}`):** Sharded `waf_script_probe_guard`, `waf_not_found_probe_guard`, and `waf_login_guard` across 16 cache-line-aligned shards (`ScriptProbeGuard` `22,778 -> 226,066 req/s` **`9.92×`**; `LoginAttemptGuard` `16,335 -> 258,921 req/s` **`15.85×`**) and made `waf.rate_guard_max_tracked_ips` configurable (`1024..=131072`, default `8192`, live `SIGHUP` resizable, strengthened Kani proofs).
+- **Universal Authenticated EDL / URL-Table Blocklist Feed (`crates/haldir-core/src/edl.rs`, `crates/haldir-http/src/blocklist_feed.rs`, `crates/haldir-cli/src/{secrets,runtime,reload,sandbox}.rs`):** Added `GET`/`HEAD /_haldir/admin/blocklist.txt` (`?family=all|v4|v6`, `?verdict=drop|all`, `?format=plain|cidr|nginx|haproxy`, `ETag`/`304`, least-privilege `http.blocklist_feed_token_env` Bearer/Basic + `{VAR}_FILE` Landlock + `SIGHUP`, `http.blocklist_feed_allowed_cidrs`, **23rd Kani proof**). Live Linux 6.12 E2E PASSED under Landlock `ABI::V5`.
+- **Anti-AI Red-Team Decoy Fidelity (`crates/haldir-core/src/decoys/{vcs.rs,env.rs,credentials.rs}`):** Fixed 3 real tells found during live DeepSeek V4.1 Flash testing on `modernist-shop.com` — format-faithful `.git/*` sub-files (`DIRC` v2 `/.git/index`, tip-consistent `refs/*`, `packed-refs`, `objects/info/packs`), per-path distinct `.env*` variants (passing `suspect_real` zero-boilerplate cross-node check), and `$2y$10$` bcrypt `.htpasswd`.
+
 ## Compressed Action|Reaction Behavioral KV Logging & Closed-Loop Embedding Extractor (`v0.3.26`–`v0.3.27`)
 
 Added opt-in, zero-PII, proxy-agnostic Action|Reaction behavioral KV logging and a closed-loop trainer/embedding extractor so production traffic behind Nginx, Caddy, HAProxy, Traefik, or inline Haldir can feed both `haldir-sentinel-train` and external embedding/sequence models directly:

@@ -90,7 +90,7 @@ pub fn render_exploit_decoy(kind: ExploitTrapKind, uri: &str, story: &Story<'_>)
         ExploitTrapKind::SsrfCloudMetadata => metadata::answer(&asked, story),
         _ => named_file(&path, story).unwrap_or_else(|| match kind {
             ExploitTrapKind::StructuralSqli => (JSON, dump::rows(story)),
-            ExploitTrapKind::SecretFileProbe => (TEXT, env::file(story)),
+            ExploitTrapKind::SecretFileProbe => (TEXT, env::file_for_path(&path, story)),
             ExploitTrapKind::WebshellProbe => ("text/html; charset=utf-8", page::webshell(story)),
             _ => read_by_exploit(&asked, story),
         }),
@@ -127,7 +127,7 @@ fn named_file(path: &str, story: &Story<'_>) -> Option<File> {
         let laravel = lower.contains("laravel") || lower.contains("/storage/logs/");
         return Some((TEXT, if laravel { logs::laravel(story) } else if wordpress { logs::wordpress(story) } else { logs::service(story) }));
     }
-    if lower.contains("/.git/") || ends(&["/.git"]) { return Some((TEXT, vcs::git(&lower, story))); }
+    if lower.contains("/.git/") || ends(&["/.git"]) { return Some(vcs::git(&lower, story)); }
     if lower.contains("/.svn") { return Some((TEXT, "12\n".to_owned())); }
     if ends(&["/.aws/credentials"]) { return Some((TEXT, credentials::aws(story))); }
     if ends(&["/.aws/config"]) { return Some((TEXT, format!("[default]\nregion = {}\noutput = json\n", story.company.region))); }

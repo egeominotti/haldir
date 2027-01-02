@@ -76,3 +76,17 @@ pub(super) fn validate_unix_socket_path(raw: Option<&str>) -> Result<(), ConfigE
     }
     Ok(())
 }
+
+pub(super) fn validate_blocklist_feed_token_env(raw: Option<&str>) -> Result<(), ConfigError> {
+    let Some(name) = raw else { return Ok(()); };
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(ConfigError::InvalidValue {
+            field: "http.blocklist_feed_token_env",
+            reason: "must be a non-empty ASCII alphanumeric/underscore environment variable name",
+        });
+    }
+    Ok(())
+}

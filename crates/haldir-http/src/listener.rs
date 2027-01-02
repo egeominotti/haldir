@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use haldir_core::{CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState, ScriptProbeGuard};
+use haldir_core::{CognitiveTarpit, DeploymentMode, HaldirConfig, RouterLimits, RouterState};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
@@ -162,6 +162,7 @@ impl HaldirHttpServer {
             policy: Arc::clone(&startup_policy), canary_engine,
             cached_web_bait: Arc::new(cached_web_bait), ingest_secret: Arc::new(deps.ingest_secret),
             peer_secret: Arc::new(cfg.peer_secret), sentinel_secret: Arc::new(cfg.sentinel_secret),
+            blocklist_feed_token: Arc::new(cfg.blocklist_feed_token),
             peer_ml_dsa_verify_keys: Arc::new(peer_ml_dsa_verify_keys),
         };
         let (sentinel, sentinel_rx) = init_sentinel_channel(startup_policy.sentinel.enabled, startup_policy.sentinel.queue_capacity);
@@ -185,9 +186,10 @@ impl HaldirHttpServer {
             tarpit_chunk_delay: cfg.tarpit_chunk_delay, tarpit_max_chunks: cfg.tarpit_max_chunks.max(1),
             max_sessions: cfg.tarpit_max_sessions.max(1),
             actors: Arc::new(Mutex::new(HashMap::new())), mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
-            mcp_progress: Arc::new(Mutex::new(HashMap::new())), waf_rate_guard: Arc::new(ShardedRateGuard::new()),
-            waf_script_probe_guard: Arc::new(Mutex::new(ScriptProbeGuard::new())),
-            waf_not_found_probe_guard: Arc::default(), waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, behavior_log, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
+            mcp_progress: Arc::new(Mutex::new(HashMap::new())),
+            waf_rate_guard: Arc::new(ShardedRateGuard::with_capacity(startup_policy.waf.rate_guard_max_tracked_ips)),
+            waf_script_probe_guard: Arc::default(), waf_not_found_probe_guard: Arc::default(),
+            waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, behavior_log, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });
         Ok(Self {
             state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx, behavior_worker,

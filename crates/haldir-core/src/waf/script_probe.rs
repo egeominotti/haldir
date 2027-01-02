@@ -171,8 +171,12 @@ impl ScriptProbeBucket {
 }
 
 /// Returns `true` when inserting an untracked canonical IP must evict an existing bucket first.
-pub(super) const fn needs_script_probe_eviction(tracked_ips: usize, key_present: bool) -> bool {
-    !key_present && tracked_ips >= MAX_SCRIPT_PROBE_IPS
+pub(super) const fn needs_script_probe_eviction(
+    tracked_ips: usize,
+    max_tracked_ips: usize,
+    key_present: bool,
+) -> bool {
+    !key_present && tracked_ips >= max_tracked_ips
 }
 
 /// Pure Sans-IO distinct-hash probe step invoked directly by [`ScriptProbeGuard::check_and_record`].
@@ -208,15 +212,31 @@ pub(super) fn record_script_probe_hit(
 }
 
 /// Pure Sans-IO, O(1)-memory-bounded per-IP distinct script/404 probe enumeration guard.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ScriptProbeGuard {
     buckets: HashMap<IpAddr, ScriptProbeBucket>,
+    max_tracked_ips: usize,
+}
+
+impl Default for ScriptProbeGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ScriptProbeGuard {
     /// Creates an empty guard bounded strictly at [`MAX_SCRIPT_PROBE_IPS`] canonical IPs.
     pub fn new() -> Self {
-        Self { buckets: HashMap::new() }
+        Self { buckets: HashMap::new(), max_tracked_ips: MAX_SCRIPT_PROBE_IPS }
+    }
+
+    /// Creates an empty guard with an explicit per-instance cap (`1..=MAX_SCRIPT_PROBE_IPS`) so
+    /// sharded callers enforce the exact global bound.
+    pub fn with_max_tracked_ips(max_tracked_ips: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            max_tracked_ips: max_tracked_ips.clamp(1, MAX_SCRIPT_PROBE_IPS),
+        }
     }
 
     /// Returns the number of currently tracked canonical client IPs / prefixes.
@@ -237,7 +257,11 @@ impl ScriptProbeGuard {
             return false;
         }
         let key = canonical_ip(ip);
-        if needs_script_probe_eviction(self.buckets.len(), self.buckets.contains_key(&key)) {
+        if needs_script_probe_eviction(
+            self.buckets.len(),
+            self.max_tracked_ips,
+            self.buckets.contains_key(&key),
+        ) {
             self.evict_for_capacity(now_ms);
         }
         let bucket = self
@@ -250,7 +274,7 @@ impl ScriptProbeGuard {
     fn evict_for_capacity(&mut self, now_ms: u64) {
         self.buckets
             .retain(|_, b| !is_window_over(b.window_start_ms, now_ms, SCRIPT_PROBE_WINDOW_MS));
-        if self.buckets.len() >= MAX_SCRIPT_PROBE_IPS
+        if self.buckets.len() >= self.max_tracked_ips
             && let Some(oldest_ip) = self
                 .buckets
                 .iter()

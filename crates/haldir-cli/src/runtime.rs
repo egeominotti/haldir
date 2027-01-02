@@ -158,6 +158,7 @@ impl HaldirRuntime {
                 HttpServerConfig::new(cfg.clone())
                     .with_peer_secret(secrets.peer_secret.clone())
                     .with_sentinel_secret(secrets.sentinel_secret.clone())
+                    .with_blocklist_feed_token(secrets.blocklist_feed_token.clone())
                     .with_landlock_enforced(ll_active)
                     .with_memory_limit(crate::memory_limit::memory_limit())
                     .with_memory_in_use(crate::memory_limit::memory_in_use())

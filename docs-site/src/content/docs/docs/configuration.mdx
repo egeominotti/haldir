@@ -147,6 +147,8 @@ The web side: listeners, the inline proxy, the maze, hidden bait and TLS. See [R
 | `peer_ml_dsa_verify_keys` | string list | `[]` | Reload | Paths to peers' ML-DSA-65 public keys |
 | `peer_revoked_node_ids` | string list | `[]` | Reload | Peer node IDs to refuse |
 | `peer_tls_revoked_serials` | string list | `[]` | Reload | Peer certificate serials to refuse, in hex |
+| `blocklist_feed_token_env` | string | unset | Reload | Env var (or `<NAME>_FILE`) holding a least-privilege Bearer/Basic read token exclusively for `GET`/`HEAD /_haldir/admin/blocklist.txt` |
+| `blocklist_feed_allowed_cidrs` | CIDR list | `[]` | Reload | Restricts non-loopback requests to `GET`/`HEAD /_haldir/admin/blocklist.txt` to these router/firewall management CIDRs |
 
 </details>
 
@@ -161,6 +163,7 @@ The optional Zero-Rule WAF, which parses requests for injections instead of matc
 | `exclude_paths` | string list | `[]` | Path prefixes the WAF skips. No blank entries |
 | `inspect_post_body_bytes` | integer | `8192` | Bytes of each write request body inspected, in `inline` mode. `0` to `65536`; `0` skips bodies |
 | `rate_limit_rpm` | integer | `120` | Requests per minute per client. `0` turns the limit off |
+| `rate_guard_max_tracked_ips` | integer | `8192` | Concurrent unique client IPs tracked by the 16-shard sliding-window rate guard (`1024` to `131072`; hot-reloaded on `SIGHUP`) |
 | `script_probe_threshold` | integer | `6` | Different unknown scripts or probe files per client in 2 minutes before trapping. `0` to `32`; `0` turns it off |
 | `login_attempt_limit` | integer | `150` | Sign-in `POST`s per client in 24 hours. `0` to `10000`; `0` turns it off |
 | `response_dlp_enabled` | bool | `false` | Inspect app responses for leaked secrets and files (`inline` mode) |

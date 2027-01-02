@@ -7,7 +7,8 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::peer_sync::load_peer_verify_keys;
-use crate::persist::deterministic_canary_id;
+use crate::persist::{deterministic_canary_id, now_unix_ms};
+use crate::rate_guard::ShardedRateGuard;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
 
@@ -36,6 +37,7 @@ pub struct HttpReloadHandle {
     tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
+    waf_rate_guard: Arc<ShardedRateGuard>,
     reload_mu: Arc<Mutex<()>>,
     http_client: reqwest::Client,
     node_secret: [u8; 32],
@@ -62,6 +64,7 @@ impl HttpReloadHandle {
             tls_acceptor: Arc::clone(&state.tls_acceptor),
             peer_tls_acceptor: Arc::clone(&state.peer_tls_acceptor),
             http3_endpoint: Arc::clone(&state.http3_endpoint),
+            waf_rate_guard: Arc::clone(&state.waf_rate_guard),
             reload_mu: Arc::clone(&state.reload_mu),
             http_client: state.http_client.clone(),
             node_secret: state.node_secret,
@@ -109,10 +112,27 @@ impl HttpReloadHandle {
     pub fn apply_with_all_secrets(
         &self,
         new_policy: HaldirConfig,
+        canary_engine: CanaryEngine,
+        ingest_secret: Option<Vec<u8>>,
+        peer_secret: Option<Vec<u8>>,
+        sentinel_secret: Option<Vec<u8>>,
+    ) -> Result<ReloadDiff, HttpError> {
+        let existing_feed = (*self.config.load().blocklist_feed_token).clone();
+        self.apply_with_all_secrets_and_feed(
+            new_policy, canary_engine, ingest_secret, peer_secret, sentinel_secret, existing_feed,
+        )
+    }
+
+    /// Atomically swaps live policy, canary engine, tarpit, and all runtime secrets including the
+    /// optional `blocklist_feed_token` and live `waf.rate_guard_max_tracked_ips` resize.
+    pub fn apply_with_all_secrets_and_feed(
+        &self,
+        new_policy: HaldirConfig,
         mut canary_engine: CanaryEngine,
         ingest_secret: Option<Vec<u8>>,
         peer_secret: Option<Vec<u8>>,
         sentinel_secret: Option<Vec<u8>>,
+        blocklist_feed_token: Option<Vec<u8>>,
     ) -> Result<ReloadDiff, HttpError> {
         new_policy
             .validate()
@@ -158,6 +178,7 @@ impl HttpReloadHandle {
             new_policy.http.allowed_origin.clone(),
             new_policy.http.maze_template,
         ));
+        let new_rate_cap = new_policy.waf.rate_guard_max_tracked_ips;
         let new_policy_arc = Arc::new(new_policy);
         let new_snapshot = Arc::new(HttpConfigSnapshot {
             policy: Arc::clone(&new_policy_arc),
@@ -166,15 +187,13 @@ impl HttpReloadHandle {
             ingest_secret: Arc::new(ingest_secret),
             peer_secret: Arc::new(peer_secret),
             sentinel_secret: Arc::new(sentinel_secret),
+            blocklist_feed_token: Arc::new(blocklist_feed_token),
             peer_ml_dsa_verify_keys: Arc::new(reloaded_peer_keys),
         });
 
-        // Strictly serialize concurrent callers of `apply` so diff computation and atomic
-        // `tls` + `tarpit` + `config` publication can never interleave.
         let diff = {
             let _reload_guard = self.reload_mu.lock().unwrap_or_else(|e| e.into_inner());
             let diff = compute_reload_diff(&self.startup, &new_policy_arc);
-            // Rotate certificates only: an empty slot is a listener started in plaintext, and it stays so.
             if let Some((new_acc, new_quic)) = reloaded_tls && self.tls_acceptor.load().is_some() {
                 self.tls_acceptor.store(Arc::new(Some(new_acc)));
                 if let (Some(q_cfg), Some(ep)) = (new_quic, &**self.http3_endpoint.load()) {
@@ -184,6 +203,7 @@ impl HttpReloadHandle {
             if let Some(new_peer_acc) = reloaded_peer_tls && self.peer_tls_acceptor.load().is_some() {
                 self.peer_tls_acceptor.store(Arc::new(Some(new_peer_acc)));
             }
+            self.waf_rate_guard.set_max_tracked_ips(new_rate_cap, now_unix_ms());
             self.tarpit.store(Arc::clone(&new_tarpit));
             self.config.store(new_snapshot);
             diff
@@ -218,70 +238,26 @@ pub fn know_given_aws_keys(engine: &mut CanaryEngine, node_secret: &[u8; 32]) {
 
 fn compute_reload_diff(prev: &HaldirConfig, next: &HaldirConfig) -> ReloadDiff {
     let mut restart_required = Vec::new();
-    if prev.mode != next.mode {
-        restart_required.push("mode");
-    }
-    if prev.http.enabled != next.http.enabled {
-        restart_required.push("http.enabled");
-    }
-    if prev.http.listen_addr != next.http.listen_addr {
-        restart_required.push("http.listen_addr");
-    }
-    if prev.http.admin_listen_addr != next.http.admin_listen_addr {
-        restart_required.push("http.admin_listen_addr");
-    }
-    if prev.http.check_listen_addr != next.http.check_listen_addr {
-        restart_required.push("http.check_listen_addr");
-    }
-    if prev.http.check_unix_socket != next.http.check_unix_socket {
-        restart_required.push("http.check_unix_socket");
-    }
-    if prev.http.peer_listen_addr != next.http.peer_listen_addr {
-        restart_required.push("http.peer_listen_addr");
-    }
-    if prev.http.upstream_url != next.http.upstream_url {
-        restart_required.push("http.upstream_url");
-    }
-    if prev.http.proxy_protocol_v2 != next.http.proxy_protocol_v2 {
-        restart_required.push("http.proxy_protocol_v2");
-    }
-    if prev.http.max_connections_per_ip != next.http.max_connections_per_ip {
-        restart_required.push("http.max_connections_per_ip");
-    }
-    if prev.http.enable_http2 != next.http.enable_http2 {
-        restart_required.push("http.enable_http2");
-    }
-    let prev_tls_on = prev.http.tls_cert_path.is_some();
-    let next_tls_on = next.http.tls_cert_path.is_some();
-    if prev_tls_on != next_tls_on {
-        restart_required.push("http.tls_enabled");
-    }
-    if prev.http.peer_tls_cert_path.is_some() != next.http.peer_tls_cert_path.is_some() {
-        restart_required.push("http.peer_tls_enabled");
-    }
-    if prev.http.enable_http3 != next.http.enable_http3
-        || prev.http.http3_listen_addr != next.http.http3_listen_addr
-    {
-        restart_required.push("http.http3");
-    }
-    if prev.http.inline_proxy_permits != next.http.inline_proxy_permits {
-        restart_required.push("http.inline_proxy_permits");
-    }
-    if prev.http.tarpit_permits != next.http.tarpit_permits {
-        restart_required.push("http.tarpit_permits");
-    }
-    if prev.sentinel.enabled != next.sentinel.enabled {
-        restart_required.push("sentinel.enabled");
-    }
-    if prev.sentinel.socket_path != next.sentinel.socket_path {
-        restart_required.push("sentinel.socket_path");
-    }
-    if prev.sentinel.secret_env != next.sentinel.secret_env {
-        restart_required.push("sentinel.secret_env");
-    }
-    if prev.sentinel.queue_capacity != next.sentinel.queue_capacity {
-        restart_required.push("sentinel.queue_capacity");
-    }
+    if prev.mode != next.mode { restart_required.push("mode"); }
+    if prev.http.enabled != next.http.enabled { restart_required.push("http.enabled"); }
+    if prev.http.listen_addr != next.http.listen_addr { restart_required.push("http.listen_addr"); }
+    if prev.http.admin_listen_addr != next.http.admin_listen_addr { restart_required.push("http.admin_listen_addr"); }
+    if prev.http.check_listen_addr != next.http.check_listen_addr { restart_required.push("http.check_listen_addr"); }
+    if prev.http.check_unix_socket != next.http.check_unix_socket { restart_required.push("http.check_unix_socket"); }
+    if prev.http.peer_listen_addr != next.http.peer_listen_addr { restart_required.push("http.peer_listen_addr"); }
+    if prev.http.upstream_url != next.http.upstream_url { restart_required.push("http.upstream_url"); }
+    if prev.http.proxy_protocol_v2 != next.http.proxy_protocol_v2 { restart_required.push("http.proxy_protocol_v2"); }
+    if prev.http.max_connections_per_ip != next.http.max_connections_per_ip { restart_required.push("http.max_connections_per_ip"); }
+    if prev.http.enable_http2 != next.http.enable_http2 { restart_required.push("http.enable_http2"); }
+    if prev.http.tls_cert_path.is_some() != next.http.tls_cert_path.is_some() { restart_required.push("http.tls_enabled"); }
+    if prev.http.peer_tls_cert_path.is_some() != next.http.peer_tls_cert_path.is_some() { restart_required.push("http.peer_tls_enabled"); }
+    if prev.http.enable_http3 != next.http.enable_http3 || prev.http.http3_listen_addr != next.http.http3_listen_addr { restart_required.push("http.http3"); }
+    if prev.http.inline_proxy_permits != next.http.inline_proxy_permits { restart_required.push("http.inline_proxy_permits"); }
+    if prev.http.tarpit_permits != next.http.tarpit_permits { restart_required.push("http.tarpit_permits"); }
+    if prev.sentinel.enabled != next.sentinel.enabled { restart_required.push("sentinel.enabled"); }
+    if prev.sentinel.socket_path != next.sentinel.socket_path { restart_required.push("sentinel.socket_path"); }
+    if prev.sentinel.secret_env != next.sentinel.secret_env { restart_required.push("sentinel.secret_env"); }
+    if prev.sentinel.queue_capacity != next.sentinel.queue_capacity { restart_required.push("sentinel.queue_capacity"); }
     if prev.observability.behavior_kv_path != next.observability.behavior_kv_path
         || prev.observability.behavior_kv_max_bytes != next.observability.behavior_kv_max_bytes
         || prev.observability.behavior_kv_max_backups != next.observability.behavior_kv_max_backups

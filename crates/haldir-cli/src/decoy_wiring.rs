@@ -142,6 +142,7 @@ mod tests {
             webhook_secret: None,
             peer_secret: None,
             sentinel_secret: None,
+            blocklist_feed_token: None,
             ml_dsa_keypair: None,
         };
         let rt = HaldirRuntime::start(
