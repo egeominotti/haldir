@@ -62,6 +62,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             listen_addr: String::new(),
             admin_listen_addr: String::new(),
             check_listen_addr: None, check_unix_socket: None,
+            blocklist_feed_token_env: None, blocklist_feed_allowed_cidrs: Vec::new(),
             peer_listen_addr: None,
             peer_allowed_cidrs: Vec::new(),
             peer_tls_cert_path: None,

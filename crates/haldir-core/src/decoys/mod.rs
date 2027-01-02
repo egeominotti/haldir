@@ -22,7 +22,7 @@ pub use chain::{ApiAnswer, Archive, Step, Token, api_root, archive_made, archive
 pub use json::{Object, list};
 pub use pages::{Page, check_fields, check_path, export_link, render_page};
 pub(crate) use wordpress::author_id;
-pub use wordpress::rest_headers;
+pub use wordpress::{WpUsersAnswer, WpUsersTarget, render_wp_users, rest_headers, rest_single_headers};
 
 use crate::canary::ReaderKeys;
 use crate::exploit_traps::{ExploitDecoyResponse, ExploitTrapKind, decoded_uri};

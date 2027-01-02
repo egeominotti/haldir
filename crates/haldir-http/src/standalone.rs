@@ -73,6 +73,9 @@ async fn handle_root(
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
+    if let Some(resp) = maybe_handle_wp_users_decoy(&state, &ctx, method.as_str(), &uri, &headers) {
+        return resp;
+    }
     if let Some(resp) = maybe_handle_exploit_trap(&state, &ctx, &uri, &headers) {
         return resp;
     }

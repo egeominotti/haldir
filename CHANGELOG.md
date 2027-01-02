@@ -5,6 +5,24 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.29] - 2027-01-02
+
+Anti-AI WordPress user-enumeration decoy fidelity (closing all 3 live red-team tells surfaced during a 45-technique DeepSeek V4.1 Flash evaluation on `modernist-shop.com`) and Kani `HttpConfig` harness sync.
+
+### Security & Stealth
+
+- **Root `rest_route` WP decoy parity (`crates/haldir-http/src/standalone.rs`):**
+  - Wired `maybe_handle_wp_users_decoy` into `handle_root` so clean-IP `GET/HEAD /?rest_route=/wp/v2/users*` requests routed to the standalone tarpit listener return the WordPress REST JSON decoy instead of falling through to the generic `Page::Front` HTML page.
+- **WordPress REST `/wp-json/wp/v2/users*` subpath fidelity (`crates/haldir-core/src/decoys/wordpress.rs`, `crates/haldir-http/src/internal_api_bait.rs`):**
+  - Differentiated collection (`/users`, `200` array with `X-WP-Total: 2`), single author (`/users/{id}`, `200` single JSON object without `X-WP-Total` or `404 rest_user_invalid_id`), authenticated self probe (`/users/me`, `401 rest_not_logged_in`), and unknown subpaths (`404 rest_no_route`) consistently across path and `rest_route=` query forms for both clean and trapped actors.
+- **Crawler-safe WordPress users sitemap blocking (`crates/haldir-http/src/internal_api_bait.rs`):**
+  - When `http.wp_users_decoy = true`, unauthenticated `/wp-sitemap-users-*.xml` and `?sitemap=users` requests return a crawler-safe `404 Not Found` (`X-Robots-Tag: noindex`, zero canary links, zero IP bans) while keeping `/wp-sitemap.xml`, post/product sitemaps, and authenticated WordPress sessions untouched.
+
+### Fixed
+
+- **Kani CBMC harness compilation (`crates/haldir-core/src/{classifier,sentinel}/kani_proofs.rs`):**
+  - Populated `blocklist_feed_token_env` and `blocklist_feed_allowed_cidrs` in explicit `#[cfg(kani)]` `HttpConfig` initializers so all 23 Kani CBMC proofs compile and verify cleanly.
+
 ## [0.3.28] - 2027-01-02
 
 High-Traffic Scale Pack (`8×–16×` multi-core ban-storm & WAF storm scaling verified on Proxmox KVM), Universal Authenticated EDL / URL-Table Blocklist Feed for perimeter firewalls, and Anti-AI Red-Team Decoy Stealth Hardening.

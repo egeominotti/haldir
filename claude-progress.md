@@ -2,6 +2,15 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Anti-AI WordPress Decoy Fidelity & Kani Harness Sync (`v0.3.29`)
+
+Closed 3 real WordPress decoy tells surfaced by a live 45-technique DeepSeek V4.1 Flash red-team test on `modernist-shop.com` (0 bypasses against the Haldir gate) and synced explicit `#[cfg(kani)]` `HttpConfig` initializers for all 23 CBMC proofs:
+
+- **`standalone.rs::handle_root`:** Calls `maybe_handle_wp_users_decoy` before `Page::Front`, eliminating the `/?rest_route=/wp/v2/users` HTML leak on clean IPs.
+- **WordPress REST subpath fidelity (`crates/haldir-core/src/decoys/wordpress.rs`, `crates/haldir-http/src/internal_api_bait.rs`):** `/users` returns the 2-user array (`X-WP-Total: 2`), `/users/{id}` returns a single JSON object (no `X-WP-Total`) or `404 rest_user_invalid_id`, `/users/me` returns `401 rest_not_logged_in`, and unknown subpaths return `404 rest_no_route` — verified by Zero-Mock `crates/haldir-http/tests/wp_users_decoy_fidelity_real.rs`.
+- **Crawler-safe users sitemap protection:** With `http.wp_users_decoy = true`, unauthenticated `/wp-sitemap-users-*.xml` / `?sitemap=users` return `404 Not Found` (`X-Robots-Tag: noindex`, zero canary links, zero bans) without touching `/wp-sitemap.xml`, post/product sitemaps, or logged-in WordPress admins.
+- **Kani CBMC:** Added `blocklist_feed_token_env` and `blocklist_feed_allowed_cidrs` to `crates/haldir-core/src/{classifier,sentinel}/kani_proofs.rs`.
+
 ## High-Traffic Scale Pack, Universal EDL Blocklist Feed & Anti-AI Decoy Fidelity (`v0.3.28`)
 
 Implemented and verified back-to-back BEFORE (`v0.3.27`) vs AFTER (`v0.3.28`) on ephemeral 16-vCPU Proxmox KVM Linux `6.12.124` (`VM 906` destroyed `--purge`):

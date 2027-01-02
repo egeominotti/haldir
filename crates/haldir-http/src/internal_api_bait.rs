@@ -5,10 +5,10 @@ use std::borrow::Cow;
 use axum::Router;
 use axum::extract::{Extension, State};
 use axum::http::header::{AUTHORIZATION, COOKIE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
-use haldir_core::decoys::{Links, Page, rest_headers};
+use haldir_core::decoys::{Links, Page, WpUsersTarget, render_wp_users, rest_headers, rest_single_headers};
 use haldir_core::{ActorKey, CanaryId, CanaryKind, CanaryMatch, normalize_path_cow, reader_bytes, reader_key_ids};
 
 use crate::audit_log::AuditRequest;
@@ -17,7 +17,7 @@ use crate::note::note;
 use crate::persist::{deterministic_canary_id, now_unix_ms, sha256_bytes};
 use crate::standalone::guard_or_ctx;
 use crate::state::{HttpConfigSnapshot, HttpState, PeerInfo, RequestContext};
-use crate::story::{Reader, page, trap_link};
+use crate::story::{Reader, page, tell, trap_link};
 use crate::tarpit_stream::apply_tarpit_headers;
 use crate::trapped::taking_id;
 
@@ -33,7 +33,7 @@ pub(crate) fn is_internal_api_decoy_path(path: &str) -> bool {
 }
 
 /// Returns `true` for `GET`/`HEAD` requests of somebody who is not logged in and probes the WordPress REST user list
-/// (`/wp-json/wp/v2/users` or `rest_route=/wp/v2/users`, in any encoding of the query; `path` must
+/// (`/wp-json/wp/v2/users*`, `rest_route=/wp/v2/users*`, or `/wp-sitemap-users-*.xml` / `?sitemap=users`; `path` must
 /// already be canonical). What a page of the site itself asks for, and what comes with a login cookie of WordPress, a nonce or an
 /// `Authorization` header, is left to the site: any other cookie would only tell the visitor that the answer depends on it.
 pub fn is_wp_users_enum_request(
@@ -42,23 +42,60 @@ pub fn is_wp_users_enum_request(
     query: Option<&str>,
     headers: &HeaderMap,
 ) -> bool {
+    wp_users_target(method, path, query, headers).is_some()
+}
+
+fn wp_users_target(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<WpUsersTarget> {
     if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
-        return false;
+        return None;
     }
     let route_path = strip_index_php_prefix(path);
-    let targets_users = (route_path
-        .get(..WP_REST_USERS_PATH.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(WP_REST_USERS_PATH))
-        && matches!(route_path.as_bytes().get(WP_REST_USERS_PATH.len()), None | Some(b'/')))
-        || query.is_some_and(|q| q.split('&').any(is_wp_users_rest_route));
-    if !targets_users {
-        return false;
-    }
+    let target = match_wp_users_path(route_path)
+        .or_else(|| query.and_then(|q| q.split('&').find_map(match_wp_users_rest_route)))
+        .or_else(|| match_wp_users_sitemap(path, route_path, query))?;
     let has_value = |name: HeaderName| headers.get(name).is_some_and(|v: &HeaderValue| !v.as_bytes().trim_ascii().is_empty());
     // A theme or a headless front end has the browser ask for the authors, whoever visits. Anybody can write the header, but a page
     // that shows its visitors invented people is worse than a list that WordPress gives away anyhow.
-    if headers.get(SEC_FETCH_SITE).is_some_and(|site| site.as_bytes().trim_ascii() == b"same-origin") { return false; }
-    !(has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login))
+    if headers.get(SEC_FETCH_SITE).is_some_and(|site| site.as_bytes().trim_ascii() == b"same-origin") { return None; }
+    if has_value(AUTHORIZATION) || has_value(X_WP_NONCE) || headers.get_all(COOKIE).iter().any(is_wp_login) {
+        return None;
+    }
+    Some(target)
+}
+
+fn match_wp_users_path(route_path: &str) -> Option<WpUsersTarget> {
+    if route_path.get(..WP_REST_USERS_PATH.len()).is_some_and(|head| head.eq_ignore_ascii_case(WP_REST_USERS_PATH))
+        && matches!(route_path.as_bytes().get(WP_REST_USERS_PATH.len()), None | Some(b'/'))
+    {
+        return Some(parse_users_subpath(&route_path[WP_REST_USERS_PATH.len()..]));
+    }
+    None
+}
+
+fn parse_users_subpath(rest: &str) -> WpUsersTarget {
+    if rest.is_empty() || rest == "/" {
+        return WpUsersTarget::List;
+    }
+    let trimmed = rest.strip_prefix('/').unwrap_or(rest);
+    let seg = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if seg.is_empty() {
+        return WpUsersTarget::List;
+    }
+    if seg.contains('/') {
+        return WpUsersTarget::InvalidSubpath;
+    }
+    if seg.eq_ignore_ascii_case("me") {
+        return WpUsersTarget::Me;
+    }
+    if seg.bytes().all(|b| b.is_ascii_digit()) {
+        return seg.parse::<u64>().map_or(WpUsersTarget::InvalidSubpath, WpUsersTarget::ById);
+    }
+    WpUsersTarget::InvalidSubpath
 }
 
 fn strip_index_php_prefix(path: &str) -> &str {
@@ -79,23 +116,53 @@ fn is_wp_login(cookies: &HeaderValue) -> bool {
 }
 
 /// Normalising the whole `name=value` pair decodes both and adds the leading slash.
-fn is_wp_users_rest_route(pair: &str) -> bool {
+fn match_wp_users_rest_route(pair: &str) -> Option<WpUsersTarget> {
     const ROUTES: [&str; 2] = ["/rest_route=/wp/v2/users", "/rest_route=wp/v2/users"];
     let bytes = pair.as_bytes();
     if !bytes.contains(&b'%') && !bytes.contains(&b'.')
         && (bytes.len() < 22 || !pair.get(..11).is_some_and(|h| h.eq_ignore_ascii_case("rest_route=")))
     {
-        return false;
+        return None;
     }
-    normalize_path_cow(pair).is_ok_and(|p| {
-        ROUTES.iter().any(|route| {
-            p.get(..route.len()).is_some_and(|head| head.eq_ignore_ascii_case(route))
-                && matches!(p.as_bytes().get(route.len()), None | Some(b'/'))
-        })
-    })
+    let normalized = normalize_path_cow(pair).ok()?;
+    for route in ROUTES {
+        if normalized.get(..route.len()).is_some_and(|head| head.eq_ignore_ascii_case(route))
+            && matches!(normalized.as_bytes().get(route.len()), None | Some(b'/'))
+        {
+            return Some(parse_users_subpath(&normalized[route.len()..]));
+        }
+    }
+    None
 }
 
-/// Serves the user list of a WordPress site about the invented company when `http.wp_users_decoy` is
+fn match_wp_users_sitemap(path: &str, route_path: &str, query: Option<&str>) -> Option<WpUsersTarget> {
+    const PREFIX: &str = "/wp-sitemap-users";
+    const SUFFIX: &str = ".xml";
+    if route_path.len() >= PREFIX.len() + SUFFIX.len()
+        && route_path.get(..PREFIX.len()).is_some_and(|h| h.eq_ignore_ascii_case(PREFIX))
+        && route_path.get(route_path.len() - SUFFIX.len()..).is_some_and(|t| t.eq_ignore_ascii_case(SUFFIX))
+    {
+        let mid = &route_path[PREFIX.len()..route_path.len() - SUFFIX.len()];
+        if mid.is_empty() || mid.strip_prefix('-').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+            return Some(WpUsersTarget::SitemapXml);
+        }
+    }
+    let is_root_entry = route_path == "/" || path.eq_ignore_ascii_case("/index.php");
+    if is_root_entry && query.is_some_and(|q| q.split('&').any(is_wp_users_sitemap_query)) {
+        return Some(WpUsersTarget::SitemapXml);
+    }
+    None
+}
+
+fn is_wp_users_sitemap_query(pair: &str) -> bool {
+    let bytes = pair.as_bytes();
+    if !bytes.contains(&b'%') && (bytes.len() != 13 || !pair.eq_ignore_ascii_case("sitemap=users")) {
+        return false;
+    }
+    normalize_path_cow(pair).is_ok_and(|p| p.eq_ignore_ascii_case("/sitemap=users"))
+}
+
+/// Serves WordPress-faithful decoy responses for unauthenticated user enumeration when `http.wp_users_decoy` is
 /// enabled, to callers who are not allowlisted and not logged in (blocking clean-IP `webfetch` recon).
 pub(crate) fn maybe_handle_wp_users_decoy(
     state: &HttpState,
@@ -112,23 +179,35 @@ pub(crate) fn maybe_handle_wp_users_decoy(
         return None;
     }
     let path = normalize_path_cow(uri.path()).unwrap_or(Cow::Borrowed(uri.path()));
-    if !is_wp_users_enum_request(method, &path, uri.query(), headers) {
-        return None;
-    }
+    let target = wp_users_target(method, &path, uri.query(), headers)?;
     let ids = ["author-a", "author-b"].map(|name| deterministic_canary_id(&state.node_secret, WP_REST_USERS_DOMAIN, name));
     let authors = ids.map(|id| snap.canary_engine.mint_author(id));
     let reader = Reader::of(state, ctx, uri, headers);
     let links = Links { authors: [&authors[0], &authors[1]], ..Links::default() };
-    let mut answer = page(state, &snap, &reader, Page::WordpressUsers, &path, &links);
-    apply_tarpit_headers(answer.headers_mut(), "application/json; charset=UTF-8", None, rest_headers(&reader.origin(&snap), 2, 1));
-    tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %ctx.client_ip, "unauthenticated WP REST users recon intercepted");
-    metrics::counter!("haldir_internal_api_decoys_total", "route" => "wp_rest_users").increment(1);
+    let rendered = tell(state, &snap, &reader, |story| render_wp_users(target, &links, story));
+    let status = StatusCode::from_u16(rendered.status).unwrap_or(StatusCode::OK);
+    let mut answer = (status, rendered.body.as_str().to_owned()).into_response();
+    let extra = if target == WpUsersTarget::SitemapXml {
+        vec![("x-robots-tag", "noindex".to_owned())]
+    } else if rendered.is_collection {
+        rest_headers(&reader.origin(&snap), 2, 1)
+    } else {
+        rest_single_headers(&reader.origin(&snap))
+    };
+    apply_tarpit_headers(answer.headers_mut(), rendered.content_type, None, extra);
+    let (metric_route, reason) = if target == WpUsersTarget::SitemapXml {
+        ("wp_users_sitemap", "wp_users_sitemap")
+    } else {
+        tracing::warn!(event = "wp_users_decoy", route = WP_REST_USERS_PATH, client_ip = %ctx.client_ip, "unauthenticated WP REST users recon intercepted");
+        note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, taking_id(state, ctx, WP_REST_USERS_DOMAIN), Vec::new());
+        ("wp_rest_users", "wp_users_decoy")
+    };
+    metrics::counter!("haldir_internal_api_decoys_total", "route" => metric_route).increment(1);
     crate::behavior_hook::maybe_emit(
         state, ctx, haldir_core::BehaviorSurface::Inline, method, uri.path(), uri.query(), headers,
         now_unix_ms(), haldir_core::SinkSubmissionKind::None, haldir_core::BehaviorReaction::WpDecoy,
-        "wp_users_decoy", false, None, Some(200),
+        reason, false, None, Some(rendered.status),
     );
-    note_list_read(state, ctx.actor_key.clone(), ctx, WP_REST_USERS_PATH, taking_id(state, ctx, WP_REST_USERS_DOMAIN), Vec::new());
     Some(answer)
 }
 
