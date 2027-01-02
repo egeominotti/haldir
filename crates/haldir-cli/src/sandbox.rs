@@ -95,6 +95,14 @@ pub fn build_sandbox_plan(cfg: &HaldirConfig, config_path: Option<&Path>) -> San
     if cfg.tetragon.enabled && let Some(log) = non_empty(cfg.tetragon.json_log_path.as_deref()) {
         push_ancestor_of_missing_dir(&mut ro_paths, &parent_dir_of(Path::new(log)));
     }
+    for route in &cfg.http.proxy.routes {
+        for p in [route.tls_cert_path.as_deref(), route.tls_key_path.as_deref()].into_iter().flatten().filter_map(|s| non_empty(Some(s))) {
+            push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
+        }
+    }
+    if cfg.http.proxy.acme.enabled && let Some(ca) = non_empty(cfg.http.proxy.acme.ca_cert_path.as_deref()) {
+        push_parent_and_canonical_target(&mut ro_paths, Path::new(ca));
+    }
     for pk in &cfg.http.peer_ml_dsa_verify_keys {
         if let Some(p) = non_empty(Some(pk.as_str())) {
             push_parent_and_canonical_target(&mut ro_paths, Path::new(p));
@@ -170,6 +178,9 @@ pub(crate) fn writable_data_dirs(cfg: &HaldirConfig) -> Vec<PathBuf> {
     if cfg.ssh.enabled && let Some(host_key) = non_empty(Some(cfg.ssh.host_key_path.as_str())) {
         push_non_root_dir(&mut dirs, parent_dir_of(Path::new(host_key)));
     }
+    if cfg.http.proxy.acme.enabled && let Some(acme_dir) = non_empty(Some(cfg.http.proxy.acme.storage_dir.as_str())) {
+        push_non_root_dir(&mut dirs, PathBuf::from(acme_dir));
+    }
     dirs
 }
 
@@ -218,22 +229,16 @@ fn push_unique(list: &mut Vec<PathBuf>, path: PathBuf) {
 
 fn push_canonical_parent_or_dir(list: &mut Vec<PathBuf>, canon: PathBuf) {
     if is_root_path(&canon) { return; }
-    if canon.is_dir() {
-        push_unique(list, canon);
-    } else if let Some(p) = canon.parent().filter(|p| !p.as_os_str().is_empty() && !is_root_path(p)) {
-        push_unique(list, p.to_path_buf());
-    } else {
-        push_unique(list, canon);
-    }
+    if canon.is_dir() { push_unique(list, canon); }
+    else if let Some(p) = canon.parent().filter(|p| !p.as_os_str().is_empty() && !is_root_path(p)) { push_unique(list, p.to_path_buf()); }
+    else { push_unique(list, canon); }
 }
 
 fn push_path_and_canonical(list: &mut Vec<PathBuf>, path: PathBuf) {
     if is_root_path(&path) { return; }
     let orig = path.clone();
     push_unique(list, path);
-    if let Ok(canon) = fs::canonicalize(&orig) && canon != orig {
-        push_canonical_parent_or_dir(list, canon);
-    }
+    if let Ok(canon) = fs::canonicalize(&orig) && canon != orig { push_canonical_parent_or_dir(list, canon); }
 }
 
 fn push_parent_and_canonical_target(list: &mut Vec<PathBuf>, file_path: &Path) {
@@ -241,51 +246,36 @@ fn push_parent_and_canonical_target(list: &mut Vec<PathBuf>, file_path: &Path) {
     let parent = parent_dir_of(file_path);
     if is_root_path(&parent) {
         if file_path.exists() { push_unique(list, file_path.to_path_buf()); }
-    } else {
-        push_path_and_canonical(list, parent);
-    }
-    if let Ok(canon) = fs::canonicalize(file_path) {
-        push_canonical_parent_or_dir(list, canon);
-    }
+    } else { push_path_and_canonical(list, parent); }
+    if let Ok(canon) = fs::canonicalize(file_path) { push_canonical_parent_or_dir(list, canon); }
 }
 
 /// Landlock cannot add a rule for a runtime socket directory that does not exist yet.
 fn warn_if_socket_parent_missing(sidecar: &str, sock: &Path) {
     let parent = parent_dir_of(sock);
     if !is_root_path(&parent) && !parent.exists() {
-        tracing::warn!(
-            sidecar,
-            missing = %parent.display(),
-            socket = %sock.display(),
-            "sidecar Unix socket directory does not exist yet: Landlock cannot grant access to a not-yet-created runtime directory; restart Haldir after the sidecar starts"
-        );
+        tracing::warn!(sidecar, missing = %parent.display(), socket = %sock.display(), "sidecar Unix socket directory does not exist yet; restart Haldir after the sidecar starts");
     }
 }
 
-/// Landlock takes rules only for what exists, and only now. For a directory that another service
-/// has yet to create, the nearest one above it is allowed instead, but never `/`.
+/// Landlock takes rules only for what exists, and only now.
 fn push_ancestor_of_missing_dir(list: &mut Vec<PathBuf>, dir: &Path) {
     if dir.exists() { return; }
-    let above = dir.ancestors().skip(1).find_map(|path| fs::canonicalize(path).ok());
-    match above.filter(|path| !is_root_path(path)) {
+    match dir.ancestors().skip(1).find_map(|path| fs::canonicalize(path).ok()).filter(|path| !is_root_path(path)) {
         Some(above) => {
-            tracing::warn!(missing = %dir.display(), allowed = %above.display(), "Tetragon log directory does not exist yet: the sandbox allows reading the directory above it. Start Haldir after Tetragon to avoid this");
+            tracing::warn!(missing = %dir.display(), allowed = %above.display(), "Tetragon log directory does not exist yet; allowing ancestor directory");
             push_unique(list, above);
         }
-        None => tracing::warn!(missing = %dir.display(), "Tetragon log directory does not exist yet: the sandbox will not allow reading it. Restart Haldir once Tetragon runs"),
+        None => tracing::warn!(missing = %dir.display(), "Tetragon log directory does not exist yet"),
     }
 }
 
 fn parent_dir_of(path: &Path) -> PathBuf {
     if is_root_path(path) { return PathBuf::from("/"); }
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    path.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
-fn non_empty(val: Option<&str>) -> Option<&str> {
-    val.map(str::trim).filter(|s| !s.is_empty())
-}
+fn non_empty(val: Option<&str>) -> Option<&str> { val.map(str::trim).filter(|s| !s.is_empty()) }
 
 pub(crate) fn is_memory_sqlite_path(path: &str) -> bool {
     let trimmed = path.trim();
@@ -294,7 +284,5 @@ pub(crate) fn is_memory_sqlite_path(path: &str) -> bool {
 
 fn strip_unix_scheme(endpoint: &str) -> Option<&str> {
     let trimmed = endpoint.trim();
-    (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("unix://"))
-        .then(|| non_empty(Some(&trimmed[7..])))
-        .flatten()
+    (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("unix://")).then(|| non_empty(Some(&trimmed[7..]))).flatten()
 }

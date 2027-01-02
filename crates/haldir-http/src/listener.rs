@@ -22,6 +22,8 @@ use crate::conn::{AcceptOptions, accept_loop, bind_std_listener};
 use crate::http3::{BoundHttp3, attach_alt_svc, bind_http3, serve_http3};
 use crate::inline_proxy::build_inline_router;
 use crate::peer_sync::{build_peer_router, load_peer_verify_keys};
+use crate::proxy_pool::RouteTable;
+use crate::proxy_runtime::{init_main_tls, new_acme_challenge_store, run_proxy_background_tasks};
 use crate::reload::{HttpReloadHandle, know_given_aws_keys};
 use crate::sentinel_client::{init_sentinel_channel, run_optional_bridge};
 use crate::standalone::build_standalone_router;
@@ -29,7 +31,8 @@ use crate::sending::SendRoom;
 use crate::rate_guard::ShardedRateGuard;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpDeps, HttpError, HttpServerConfig, HttpState, HttpStateInner};
 use crate::story::Stage;
-use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
+use crate::tls::load_peer_tls_acceptor;
+use crate::tls_sni::SniCertStore;
 use crate::upstream::{Upstream, build_probe_client, parse_inline_upstream_url};
 const CONN_CAP_HEADROOM: usize = 64;
 /// When the machine has no more memory, there are only as many places as with a limit of so much.
@@ -48,6 +51,7 @@ pub struct HaldirHttpServer {
     check_listener: Option<StdTcpListener>,
     check_unix_listener: Option<BoundCheckUnix>,
     peer_listener: Option<StdTcpListener>,
+    acme_http01_listener: Option<StdTcpListener>,
     http3_bound: Option<BoundHttp3>,
     sentinel_rx: Option<tokio::sync::mpsc::Receiver<haldir_core::SentinelEventFrame>>,
     behavior_worker: Option<BehaviorLogWorker>,
@@ -73,20 +77,9 @@ impl HaldirHttpServer {
             .validate()
             .map_err(|err| HttpError::InvalidConfig(err.to_string()))?;
 
-        let (tls_acceptor, quic_cfg) = match (
-            cfg.policy.http.tls_cert_path.as_deref(),
-            cfg.policy.http.tls_key_path.as_deref(),
-        ) {
-            (Some(cert), Some(key)) => {
-                let acc = load_tls_acceptor(cert.trim(), key.trim(), cfg.policy.http.enable_http2)?;
-                let q = cfg.policy.http.enable_http3
-                    .then(|| load_quic_server_config(cert.trim(), key.trim()))
-                    .transpose()?;
-                (Some(acc), q)
-            }
-            (None, None) => (None, None),
-            _ => return Err(HttpError::InvalidConfig("both http.tls_cert_path and http.tls_key_path must be set together".to_owned())),
-        };
+        let sni_certs = Arc::new(SniCertStore::new());
+        let (tls_acceptor, quic_cfg) = init_main_tls(&cfg.policy, &sni_certs)?;
+        let route_table = Arc::new(ArcSwap::from_pointee(RouteTable::from_config(&cfg.policy)?));
         let (peer_tls_acceptor, (upstream_url, upstream_base_path)) = (
             match (cfg.policy.http.peer_tls_cert_path.as_deref(), cfg.policy.http.peer_tls_key_path.as_deref()) {
                 (Some(cert), Some(key)) => Some(load_peer_tls_acceptor(
@@ -112,7 +105,7 @@ impl HaldirHttpServer {
         }
         let bulkhead = || InlineBulkhead::new(Ceiling::new(permits, most, memory.clone()), fit, cfg.unread_response_timeout);
         let (inline_permits, inspect_permits) = (bulkhead(), bulkhead());
-        let upstream = Upstream::new(upstream_url.as_deref(), inline_permits.clone())?;
+        let upstream = Upstream::new(upstream_url.as_deref(), route_table.load().has_https_upstream(), inline_permits.clone())?;
         let main_listener = bind_std_listener(&cfg.policy.http.listen_addr)?;
         let admin_listener = bind_std_listener(&cfg.policy.http.admin_listen_addr)?;
         let local_addr = main_listener.local_addr()?;
@@ -127,6 +120,10 @@ impl HaldirHttpServer {
         let (peer_listener, peer_addr) = bind_optional_listener(
             cfg.policy.http.peer_listen_addr.as_deref(), &peer_conflicts,
             "http.peer_listen_addr must differ from listen_addr, admin_listen_addr, and check_listen_addr",
+        )?;
+        let (acme_http01_listener, _) = bind_optional_listener(
+            cfg.policy.http.proxy.acme.enabled.then_some(cfg.policy.http.proxy.acme.http01_listen_addr.as_deref()).flatten(),
+            &peer_conflicts, "http.proxy.acme.http01_listen_addr conflicts with another listener",
         )?;
         if peer_listener.is_some() && cfg.peer_secret.is_none() {
             return Err(HttpError::InvalidConfig("http.peer_listen_addr requires a configured peer sync secret".to_owned()));
@@ -173,7 +170,7 @@ impl HaldirHttpServer {
             persist_permits: Arc::new(Semaphore::new(cfg.persist_permits.max(1))),
             config: Arc::new(ArcSwap::from_pointee(config_snapshot)),
             reload_mu: Arc::new(Mutex::new(())),
-            upstream_url, upstream_base_path, upstream,
+            upstream_url, upstream_base_path, route_table, sni_certs, acme_challenges: new_acme_challenge_store(), upstream,
             body_read_timeout: cfg.body_read_timeout.max(Duration::from_millis(1)),
             ban_table: deps.ban_table, store: deps.store, llm: deps.llm,
             llm_router: Arc::new(Mutex::new(RouterState::new(RouterLimits::for_config(&startup_policy)))),
@@ -192,7 +189,7 @@ impl HaldirHttpServer {
             waf_login_guard: Arc::default(), decision_counters: Default::default(), sentinel, behavior_log, waf_log: Arc::default(), stage: Arc::new(Stage::of(&deps.node_secret)),
         });
         Ok(Self {
-            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, http3_bound, sentinel_rx, behavior_worker,
+            state, startup_policy, startup_tarpit, main_listener, admin_listener, check_listener, check_unix_listener, peer_listener, acme_http01_listener, http3_bound, sentinel_rx, behavior_worker,
             local_addr, admin_addr, check_addr, peer_addr, proxy_v2_read_timeout: cfg.proxy_v2_read_timeout,
             tls_handshake_timeout: cfg.tls_handshake_timeout.max(Duration::from_millis(1)),
             header_read_timeout: cfg.header_read_timeout.max(Duration::from_millis(1)),
@@ -279,10 +276,13 @@ impl HaldirHttpServer {
         let sentinel_pair = self.state.sentinel.clone().zip(self.sentinel_rx).map(|(h, rx)| (h, rx, startup_socket));
         let sentinel_fut = run_optional_bridge(sentinel_pair, self.state.clone(), shutdown_rx.clone());
         let behavior_fut = run_optional_behavior_writer(self.behavior_worker, shutdown_rx.clone());
+        let proxy_bg_fut = run_proxy_background_tasks(
+            self.state.clone(), Arc::clone(&self.startup_policy), self.acme_http01_listener, internal_opts, shutdown_rx.clone(),
+        );
         tokio::try_join!(
             accept_loop(main_listener, main_router, sm, tls_slot, main_opts, shutdown_rx.clone()),
             accept_loop(admin_listener, admin_router, sa, None, internal_opts, shutdown_rx.clone()),
-            check_fut, check_unix_fut, peer_fut, h3_fut, sentinel_fut, behavior_fut,
+            check_fut, check_unix_fut, peer_fut, h3_fut, sentinel_fut, behavior_fut, proxy_bg_fut,
             crate::waf_log::run_flusher(Arc::clone(&self.state.waf_log), shutdown_rx.clone()),
         )?;
         Ok(())

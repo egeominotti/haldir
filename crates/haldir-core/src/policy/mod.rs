@@ -12,6 +12,7 @@ mod detection;
 mod enforce;
 mod notices;
 mod observability;
+mod proxy;
 mod runtime;
 mod sentinel;
 mod ssh_storage;
@@ -24,6 +25,11 @@ pub use decoy::DecoyServicesConfig;
 pub use detection::{CanaryConfig, ClassifierConfig, MAX_OFFENSE_DECAY_SECS, TetragonConfig};
 pub use enforce::{EnforceConfig, MAX_PEER_URLS};
 pub use observability::ObservabilityConfig;
+pub use proxy::{
+    AcmeConfig, DEFAULT_ACME_DIRECTORY_URL, DEFAULT_ACME_STORAGE_DIR, MAX_PROXY_ROUTES,
+    MAX_UPSTREAMS_PER_ROUTE, ProxyConfig, ProxyRouteConfig, match_proxy_route_index,
+    normalize_vhost,
+};
 pub use runtime::{LlmConfig, RouterConfig};
 pub use sentinel::{SentinelConfig, SentinelMode};
 pub use ssh_storage::{SshConfig, StorageConfig};

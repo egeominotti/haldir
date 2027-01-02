@@ -18,10 +18,13 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 
+use crate::acme_store::AcmeChallengeStore;
 use crate::bait_cache::BaitCache;
 use crate::behavior_log::BehaviorLogHandle;
 use crate::buffers::FastUploads;
+use crate::proxy_pool::RouteTable;
 use crate::sending::SendRoom;
+use crate::tls_sni::SniCertStore;
 use crate::upstream::Upstream;
 use crate::inline_permit::InlineBulkhead;
 use crate::memory_room::{Memory, MemoryInUse};
@@ -191,6 +194,9 @@ pub(crate) struct HttpStateInner {
     pub(crate) reload_mu: Arc<Mutex<()>>,
     pub(crate) upstream_url: Option<String>,
     pub(crate) upstream_base_path: String,
+    pub(crate) route_table: Arc<ArcSwap<RouteTable>>,
+    pub(crate) sni_certs: Arc<SniCertStore>,
+    pub(crate) acme_challenges: Arc<AcmeChallengeStore>,
     pub(crate) upstream: Upstream,
     pub(crate) fast_uploads: FastUploads,
     pub(crate) send_room: SendRoom,

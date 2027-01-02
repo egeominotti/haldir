@@ -36,10 +36,14 @@ pub(crate) fn parse_inline_upstream_url(
 ) -> Result<Option<(String, String)>, HttpError> {
     match policy.mode {
         DeploymentMode::Inline => {
-            let raw = policy.http.upstream_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .ok_or_else(|| HttpError::InvalidConfig(
-                    "http.upstream_url is required when mode = 'inline'".to_owned(),
-                ))?;
+            let Some(raw) = policy.http.upstream_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                if !policy.http.proxy.routes.is_empty() {
+                    return Ok(None);
+                }
+                return Err(HttpError::InvalidConfig(
+                    "http.upstream_url or http.proxy.routes is required when mode = 'inline'".to_owned(),
+                ));
+            };
             let parsed = reqwest::Url::parse(raw)
                 .map_err(|err| HttpError::InvalidConfig(format!("invalid http.upstream_url: {err}")))?;
             if !matches!(parsed.scheme(), "http" | "https") {
@@ -90,8 +94,8 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
-    pub(crate) fn new(upstream_url: Option<&str>, slots: InlineBulkhead) -> Result<Self, HttpError> {
-        let https = upstream_url.is_some_and(|url| url.starts_with("https:"));
+    pub(crate) fn new(upstream_url: Option<&str>, allow_https: bool, slots: InlineBulkhead) -> Result<Self, HttpError> {
+        let https = allow_https || upstream_url.is_some_and(|url| url.starts_with("https:"));
         let base_origin = upstream_url.and_then(|url| {
             let uri = url.parse::<Uri>().ok()?;
             Some((uri.scheme()?.clone(), uri.authority()?.clone()))
@@ -129,6 +133,8 @@ impl Upstream {
     ) -> Result<Uri, axum::response::Response> {
         let pq = req_uri.path_and_query().map_or("/", |pq| pq.as_str());
         if let Some((scheme, authority)) = &self.base_origin
+            && base.starts_with(scheme.as_str())
+            && base.contains(authority.as_str())
             && is_fast_upstream_pq(pq)
         {
             let full_pq = if base_path.is_empty() {

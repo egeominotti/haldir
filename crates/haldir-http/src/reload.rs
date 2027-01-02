@@ -8,9 +8,11 @@ use tokio_rustls::TlsAcceptor;
 use crate::camouflage_probe::spawn_camouflage_probe;
 use crate::peer_sync::load_peer_verify_keys;
 use crate::persist::{deterministic_canary_id, now_unix_ms};
+use crate::proxy_pool::RouteTable;
 use crate::rate_guard::ShardedRateGuard;
 use crate::state::{CachedWebBait, HttpConfigSnapshot, HttpError, HttpState};
 use crate::tls::{load_peer_tls_acceptor, load_quic_server_config, load_tls_acceptor};
+use crate::tls_sni::SniCertStore;
 
 /// Non-hot-reloadable HTTP/listener settings in which the new configuration differs from the one
 /// the server was started with.
@@ -37,6 +39,8 @@ pub struct HttpReloadHandle {
     tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     peer_tls_acceptor: Arc<ArcSwap<Option<TlsAcceptor>>>,
     http3_endpoint: Arc<ArcSwap<Option<quinn::Endpoint>>>,
+    route_table: Arc<ArcSwap<RouteTable>>,
+    sni_certs: Arc<SniCertStore>,
     waf_rate_guard: Arc<ShardedRateGuard>,
     reload_mu: Arc<Mutex<()>>,
     http_client: reqwest::Client,
@@ -64,6 +68,8 @@ impl HttpReloadHandle {
             tls_acceptor: Arc::clone(&state.tls_acceptor),
             peer_tls_acceptor: Arc::clone(&state.peer_tls_acceptor),
             http3_endpoint: Arc::clone(&state.http3_endpoint),
+            route_table: Arc::clone(&state.route_table),
+            sni_certs: Arc::clone(&state.sni_certs),
             waf_rate_guard: Arc::clone(&state.waf_rate_guard),
             reload_mu: Arc::clone(&state.reload_mu),
             http_client: state.http_client.clone(),
@@ -168,6 +174,10 @@ impl HttpReloadHandle {
             _ => None,
         };
 
+        let reloaded_routes = RouteTable::from_config(&new_policy)?;
+        if new_policy.http.proxy.routes.iter().any(|r| r.tls_cert_path.is_some()) {
+            self.sni_certs.load_from_policy(&new_policy)?;
+        }
         let reloaded_peer_keys = load_peer_verify_keys(&new_policy.http.peer_ml_dsa_verify_keys)?;
         know_given_aws_keys(&mut canary_engine, &self.node_secret);
 
@@ -203,6 +213,7 @@ impl HttpReloadHandle {
             if let Some(new_peer_acc) = reloaded_peer_tls && self.peer_tls_acceptor.load().is_some() {
                 self.peer_tls_acceptor.store(Arc::new(Some(new_peer_acc)));
             }
+            self.route_table.store(Arc::new(reloaded_routes));
             self.waf_rate_guard.set_max_tracked_ips(new_rate_cap, now_unix_ms());
             self.tarpit.store(Arc::clone(&new_tarpit));
             self.config.store(new_snapshot);

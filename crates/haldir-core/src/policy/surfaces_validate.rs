@@ -77,6 +77,28 @@ pub(super) fn validate_unix_socket_path(raw: Option<&str>) -> Result<(), ConfigE
     Ok(())
 }
 
+pub(super) fn validate_bait_path_prefix(raw: Option<&str>) -> Result<(), ConfigError> {
+    let Some(prefix) = raw else { return Ok(()); };
+    let trimmed = prefix.trim();
+    if trimmed.is_empty()
+        || trimmed == "/"
+        || trimmed.len() > 64
+        || !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'\\' | b'?' | b'#' | b'<' | b'>' | b'"' | b'\'')
+        })
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "http.bait_path_prefix",
+            reason: "must start with `/`, be 2..=64 safe path chars, and contain no `..` or query/whitespace",
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_blocklist_feed_token_env(raw: Option<&str>) -> Result<(), ConfigError> {
     let Some(name) = raw else { return Ok(()); };
     let valid = !name.is_empty()

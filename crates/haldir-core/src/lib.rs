@@ -90,10 +90,12 @@ pub use haldir_sentinel_proto::behavior_kv::{
 pub use ja4::{JA4_LEN, parse_tls_client_hello_ja4};
 pub use moment::Moment;
 pub use policy::{
-    BeaconConfig, BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,
-    DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
-    ObservabilityConfig, RouterConfig, SentinelConfig, SentinelMode, SshConfig, StorageConfig,
-    TetragonConfig, WafConfig, WafMode,
+    AcmeConfig, BeaconConfig, BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError,
+    DEFAULT_ACME_DIRECTORY_URL, DEFAULT_ACME_STORAGE_DIR, DecoyServicesConfig, DeploymentMode,
+    EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
+    MAX_OFFENSE_DECAY_SECS, MAX_PROXY_ROUTES, MAX_UPSTREAMS_PER_ROUTE, ObservabilityConfig,
+    ProxyConfig, ProxyRouteConfig, RouterConfig, SentinelConfig, SentinelMode, SshConfig,
+    StorageConfig, TetragonConfig, WafConfig, WafMode, match_proxy_route_index, normalize_vhost,
 };
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};

@@ -64,6 +64,7 @@ async fn handle_inline_proxy(
 }
 
 async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>, req: Request<Body>) -> Response {
+    if let Some(resp) = state.acme_challenges.maybe_serve_path(req.uri().path()) { return resp; }
     let peer = peer_ext.map(|e| e.0).unwrap_or(PeerInfo::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None));
     let ctx = resolve_request_context(peer, req.method().as_str(), req.headers(), state);
     let decision = match decide_inline(state, &ctx, req.uri(), req.headers()) {
@@ -186,17 +187,22 @@ async fn forward_upstream(
         Ok(permitted) => permitted,
         Err(answer) => return answer,
     };
-    let Some(base) = state.upstream_url.as_deref() else {
-        return refuse(StatusCode::BAD_GATEWAY, "upstream_url not configured");
-    };
-
     let (mut parts, mut req_body) = req.into_parts();
+    let req_host = visited_host(&parts.uri, &parts.headers);
+    let Some(selected) = crate::proxy_pool::select_inline_upstream(
+        &state.route_table,
+        state.upstream_url.as_deref(),
+        &state.upstream_base_path,
+        req_host.as_ref().and_then(|hv| hv.to_str().ok()),
+    ) else {
+        return refuse(StatusCode::BAD_GATEWAY, "no matching upstream route configured");
+    };
+    let accepts_gzip = crate::compress::client_accepts_gzip(&parts.headers);
     let empty = req_body.is_end_stream();
     if let Err(resp) = sanitize_bodyless_content_length(&parts.method, empty, &mut parts.headers) {
         return resp;
     }
     if matches!(parts.method, Method::GET | Method::HEAD) && !empty {
-        // Its end can be in a later packet than its head. Whoever waits for that has a permit, and is counted.
         permit.place.wait_for_client();
         match permit.unless_reclaimed(is_empty(&mut req_body, state.body_read_timeout)).await {
             Ok(true) => permit.place.client_is_done(),
@@ -204,24 +210,25 @@ async fn forward_upstream(
             Err(busy) => return busy,
         }
     }
-    let uri = match state.upstream.build_request_uri(base, &state.upstream_base_path, &parts.uri) {
+    let uri = match state.upstream.build_request_uri(&selected.base_url, &selected.base_path, &parts.uri) {
         Ok(uri) => uri,
         Err(resp) => return resp,
     };
 
     let client_ip = ctx.client_ip;
-    let (inject_any_canaries, inspect_response_dlp, allowlisted, preserve_host, upstream_header_timeout) = {
+    let (inject_any_canaries, inspect_response_dlp, allowlisted, preserve_host, compress_resp, upstream_header_timeout) = {
         let policy = state.policy();
         (
             policy.http.inject_web_canaries || policy.http.inject_json_canaries,
             policy.waf.response_dlp_enabled,
             policy.is_allowlisted(client_ip),
-            policy.http.preserve_host,
+            selected.preserve_host_override.unwrap_or(policy.http.preserve_host),
+            policy.http.proxy.compress_responses,
             Duration::from_secs(policy.http.upstream_header_timeout_secs),
         )
     };
     let site = VisitedSite {
-        host: visited_host(&parts.uri, &parts.headers),
+        host: req_host,
         https: parts.extensions.get::<ReceivedOverTls>().is_some(),
         preserve_host,
     };
@@ -229,24 +236,13 @@ async fn forward_upstream(
     let reader = Reader::of(state, ctx, &parts.uri, &parts.headers);
     let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
-    let behavior_event = parts
-        .extensions
-        .get::<crate::zero_rule_waf::WafBehaviorLogged>()
-        .is_none()
+    let behavior_event = parts.extensions.get::<crate::zero_rule_waf::WafBehaviorLogged>().is_none()
         .then(|| crate::behavior_hook::build_inline_allow_event(
             state, ctx, &parts.method, &parts.uri, &parts.headers, inject_any_canaries && !allowlisted,
-        ))
-        .flatten();
+        )).flatten();
     prepare_upstream_headers(
-        &mut parts.headers,
-        &parts.method,
-        parts.uri.path(),
-        client_ip,
-        ctx.effective_peer_trusted,
-        inject_any_canaries,
-        inspect_response_dlp,
-        allowlisted,
-        site,
+        &mut parts.headers, &parts.method, parts.uri.path(), client_ip, ctx.effective_peer_trusted,
+        inject_any_canaries, inspect_response_dlp, allowlisted, site,
     );
 
     let mut upstream_req = Request::new(Body::empty());
@@ -254,7 +250,6 @@ async fn forward_upstream(
     *upstream_req.uri_mut() = uri;
     *upstream_req.headers_mut() = parts.headers;
     let upload = UploadProgress::default();
-    // As a stream even an empty body goes out as `Transfer-Encoding: chunked`, which some apps refuse.
     if !empty && !matches!(parts.method, Method::GET | Method::HEAD) {
         *upstream_req.body_mut() = upload.track(permit.bind_upload(req_body));
     }
@@ -266,13 +261,15 @@ async fn forward_upstream(
         Err(busy) => return busy,
     };
     let mut upstream_resp = match answered {
-        Ok(Ok(resp)) => resp,
+        Ok(Ok(resp)) => { selected.record_success(); resp }
         Ok(Err(err)) => {
+            selected.record_failure();
             permit.give_up();
             warn!(error = %err, cause = err.source().map(tracing::field::display), path = %audit_safe_path(parts.uri.path()), "upstream request failed");
             return refuse(StatusCode::BAD_GATEWAY, "upstream unavailable");
         }
         Err(_) => {
+            selected.record_failure();
             permit.give_up();
             warn!(path = %audit_safe_path(parts.uri.path()), "upstream response headers timed out");
             return refuse(StatusCode::GATEWAY_TIMEOUT, "upstream timeout");
@@ -284,17 +281,9 @@ async fn forward_upstream(
     let mut out_headers = std::mem::take(upstream_resp.headers_mut());
     strip_hop_by_hop_headers(&mut out_headers);
 
-    finalize_inline_response(
-        state,
-        ctx,
-        &reader,
-        &parts.method,
-        parts.uri.path(),
-        &inbound_sink_headers,
-        wants_page,
-        upstream_resp,
-        out_headers,
-        permit,
-    )
-    .await
+    let resp = finalize_inline_response(
+        state, ctx, &reader, &parts.method, parts.uri.path(), &inbound_sink_headers,
+        wants_page, upstream_resp, out_headers, permit,
+    ).await;
+    crate::compress::maybe_compress_response(compress_resp, &parts.method, accepts_gzip, resp).await
 }
