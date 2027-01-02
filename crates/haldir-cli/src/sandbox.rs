@@ -254,7 +254,7 @@ fn push_parent_and_canonical_target(list: &mut Vec<PathBuf>, file_path: &Path) {
 fn warn_if_socket_parent_missing(sidecar: &str, sock: &Path) {
     let parent = parent_dir_of(sock);
     if !is_root_path(&parent) && !parent.exists() {
-        tracing::warn!(sidecar, missing = %parent.display(), socket = %sock.display(), "sidecar Unix socket directory does not exist yet; restart Haldir after the sidecar starts");
+        tracing::warn!(sidecar, missing = %parent.display(), socket = %sock.display(), "sidecar Unix socket directory does not exist yet; Landlock cannot allow it until Haldir restarts");
     }
 }
 

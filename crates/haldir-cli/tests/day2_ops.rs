@@ -740,6 +740,10 @@ fn test_emit_bait_supports_all_thirteen_backend_stacks_with_verifiable_token() {
         if fmt == BaitFormat::Robots {
             assert!(default_snip.contains("Disallow: /assets/v2/manifest/"));
             assert!(!default_snip.contains("tok_compat"));
+        } else if fmt == BaitFormat::Beacon {
+            assert!(default_snip.contains("/_haldir/b/b.js"));
+            assert!(default_snip.contains("data-haldir-hp=\"1\""));
+            assert!(!default_snip.contains("tok_compat"));
         } else {
             assert!(default_snip.contains("/assets/v2/manifest/tok_compat"));
             assert!(default_snip.contains("describedby"));
