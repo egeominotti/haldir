@@ -135,3 +135,17 @@ path = "fuzz_targets/fuzz_behavior_kv.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_beacon"
+path = "fuzz_targets/fuzz_beacon.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_watch_log"
+path = "fuzz_targets/fuzz_watch_log.rs"
+test = false
+doc = false
+bench = false

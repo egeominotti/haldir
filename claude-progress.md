@@ -2,6 +2,17 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## `v0.3.30` — Edge WASM (`@haldir/edge`), Browser Micro-Sensor (`@haldir/beacon`), Multi-Host ACME Reverse Proxy, `haldir watch` & Bun Migration
+
+Shipped all four additive slices in strict inward Clean Architecture (`unsafe_code = "forbid"`, zero mocks, zero `ring`, all `758` Rust files `<= 300` lines, 23/23 Kani harnesses synced, all TLA+ specs passing under `everystate`, 19/19 `fuzz/` targets compiling, 14/14 Bun Zero-Mock E2E tests passing):
+
+- **Slice 1 (`@haldir/edge`):** `crates/haldir-edge-core` + `crates/haldir-wasm` + `packages/haldir-edge` (`bun.lock`, Bun build/test).
+- **Slice 2 (`@haldir/beacon`):** `crates/haldir-core/src/{beacon.rs,beacon_js.rs,policy/beacon.rs}` + `FLAG_BEACON_*` bits `8..=15` in `haldir-sentinel-proto` + `packages/haldir-beacon` (`3.48 KB` raw / `1.56 KB` gzip, zero cookies/PII) + native `haldir-http` & `@haldir/edge` WASM ingest + `haldir emit-bait --format beacon`.
+- **Slice 3 (Multi-Host SNI Reverse Proxy + ACME v2 TLS):** `crates/haldir-core/src/policy/proxy.rs` + `crates/haldir-http/src/{proxy_pool.rs,tls_sni.rs,acme_csr.rs,acme_store.rs,acme.rs,compress.rs,proxy_runtime.rs}` + Landlock `ABI::V5` `acme.storage_dir` RW allowance; verified end-to-end with live RFC 8555 ACME v2 HTTP-01 + pure-Rust DER CSR + TLS 1.3 SNI handshake (`reverse_proxy_multi_host_acme_real`).
+- **Slice 4 (`haldir watch`):** `crates/haldir-core/src/watch_log.rs` + `crates/haldir-cli/src/{watch_tail.rs,watch_detect.rs,watch_cmd.rs}` zero-proxy-edit Caddy JSON & Nginx/Apache Combined rotation-safe log tailer (`watch_cmd_real`).
+- **Fuzz & CI:** Added `fuzz_beacon` and `fuzz_watch_log` (19 total fuzz targets, updated `.github/workflows/ci.yml` manifest assertion and `scripts/build-wasm.sh` syntax check).
+- **Proxmox KVM Linux `6.12.118` E2E (`VM 906`, purged via `qm destroy 906 --purge`):** Full 7-phase live run with Rust `1.98.1`, Bun `1.5.0`, and `wasm-bindgen 0.2.100`: `8/8` invariants, `haldir_wasm_bg.wasm` `809,149 B`, `haldir-beacon.min.js` `3.48 KB`, all Linux Rust Zero-Mock tests (incl. `127.0.0.2` HTTP/3 QUIC `8/8` & decoys `17/17`) + `14/14` Bun tests, live `haldir run` under Landlock `ABI::V5` (`NoNewPrivs=1`, `haldir_landlock_enforced=1`) with automatic RFC 8555 ACME v2 HTTP-01 (`0600` key) -> live TLS 1.3 SNI multi-host round-robin + gzip + passive failover + live HTTPS `@haldir/beacon` + WP decoys + EDL feed, live `@haldir/edge` WASM on Bun synced to daemon EDL (`67,022 req/s`, `p50=0.009ms`, `p99=0.081ms`), closed-loop `extract-kv` (`parse_errors=0`, `2,020` rows with `FLAG_BEACON_DOM_CANARY` bit 14) -> ML-DSA-65 `.hmdl` (`benign_fpr=0.0000%`), live `haldir watch` (Caddy JSON + Nginx Combined, `3` durable SQLite WAL bans, allowlist & `/xmlrpc.php` preserved), `haldir sim` 100×500 (`0` violations), and `haldir eval` (`benign_fp_rate=0.0000`).
+
 ## Haldir Edge (`@haldir/edge`) — Pure-Safe WASM Core & Web Standard TS Runtime (Slice 1)
 
 Added serverless/edge support in the same repository under strict inward Clean Architecture without modifying any existing server crate:

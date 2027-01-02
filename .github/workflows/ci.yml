@@ -34,7 +34,7 @@ jobs:
       - name: Check shell script syntax
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/check-agent-invariants.sh scripts/e2e-proxmox.sh scripts/profile-proxmox.sh scripts/pull-behavior-kv.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
+          bash -n scripts/build-wasm.sh scripts/check-agent-invariants.sh scripts/e2e-proxmox.sh scripts/profile-proxmox.sh scripts/pull-behavior-kv.sh scripts/run-mutants.sh scripts/shadow-soak-report.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
 
       - name: Install build dependencies
         run: |
@@ -317,6 +317,7 @@ jobs:
           meta = json.load(sys.stdin)
           bins = sorted(t["name"] for p in meta["packages"] for t in p["targets"] if "bin" in t["kind"])
           expected = [
+              "fuzz_beacon",
               "fuzz_behavior_kv",
               "fuzz_camouflage",
               "fuzz_canonical",
@@ -334,8 +335,9 @@ jobs:
               "fuzz_tetragon_json",
               "fuzz_vfs_shell",
               "fuzz_waf",
+              "fuzz_watch_log",
           ]
-          assert len(bins) == 17 and bins == expected, f"unexpected fuzz targets: {bins}"
+          assert len(bins) == 19 and bins == expected, f"unexpected fuzz targets: {bins}"
           print(f"Verified {len(bins)} fuzz targets: {bins}")
           '
 

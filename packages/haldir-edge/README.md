@@ -4,13 +4,14 @@ Web Standard Edge runtime for **Haldir** — active deception, polymorphic web c
 
 Runs identically on **Cloudflare Workers**, **Vercel Edge / Next.js Middleware**, **Bun**, **Deno**, and **Node.js (Express / Connect / Fastify / `node:http`)**.
 
-## Build from source
+## Build from source (Bun)
 
 ```bash
 ./scripts/build-wasm.sh
-npm --prefix packages/haldir-edge install
-npm --prefix packages/haldir-edge run build
-npm --prefix packages/haldir-edge test
+cd packages/haldir-edge
+bun install
+bun run build
+bun test
 ```
 
 ## Quick Start (Cloudflare Workers / Fetch Handler)

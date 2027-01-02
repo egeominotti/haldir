@@ -5,6 +5,27 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.30] - 2027-01-02
+
+Four additive deployment & detection slices preserving 100% of existing Haldir server modes, zero-mock guarantees, `unsafe_code = "forbid"`, and TLA+/Kani invariants: **Haldir Edge (`@haldir/edge` WASM)**, **Haldir Beacon (`@haldir/beacon` passive micro-sensor)**, **Multi-Host SNI Reverse Proxy + Health-Checked Pools + Gzip + Automatic ACME v2 TLS**, and **`haldir watch` zero-proxy-edit access-log tailer**, plus Bun toolchain migration and 2 new fuzz targets (19 total).
+
+### Added
+
+- **Haldir Edge (`@haldir/edge` — `crates/haldir-edge-core`, `crates/haldir-wasm`, `packages/haldir-edge`, `scripts/build-wasm.sh`):**
+  - Compiled `haldir-core` + pure-Safe `haldir-edge-core` to WebAssembly (`wasm32-unknown-unknown`, `~790 KiB` release `.wasm`) behind a zero-dependency Web Standard `Request`/`Response` TypeScript runtime (`createHaldirEdge`, `withCloudflareWorker`, `withNextMiddleware`, `withFetchHandler`, `withNodeMiddleware`).
+  - Supports stateless canary detection + stealth bait headers, WordPress user-enumeration decoys, exploit traps, zero-rule WAF, per-node `SinkWords` cognitive tarpit sink, streaming Response DLP (including `image/svg+xml` and non-deadlocking WHATWG stream cancel), lossless v1 `behavior.kv` line emission, fail-closed rejection of spoofable `X-Forwarded-For`/`Forwarded`, and pluggable `BanStore` (`MemoryBanStore`, `EdlSyncBanStore` synced to a live daemon's EDL feed with RFC 5952 IPv6/mapped-IPv4 canonicalization + `ETag`/`304`, `CloudflareKvBanStore`, `CloudflareDoBanStore`).
+- **Haldir Beacon (`@haldir/beacon` — `crates/haldir-core/src/{beacon.rs,beacon_js.rs,policy/beacon.rs}`, `crates/haldir-sentinel-proto/src/features.rs`, `crates/haldir-http/src/beacon.rs`, `crates/haldir-edge-core/src/beacon.rs`, `packages/haldir-beacon`):**
+  - Pure Sans-IO signed stateless nonce (`HMAC`/`BLAKE3`, replay-window capped) + browser-automation & DOM-canary signal scorer feeding `flags` bits `8..=15` (`FLAG_BEACON_VERIFIED`..`FLAG_BEACON_ANOMALOUS_TIMING`, `BEACON_FLAGS_MASK`) with zero wire/KV `v=1` breaking changes.
+  - Compact `3.48 KB` raw (`1.56 KB` gzip) zero-cookie, zero-PII, strictly passive browser micro-sensor (`GET /_haldir/b/b.js`, `GET /_haldir/b/n`, `POST /_haldir/b/t`) supported on both native `haldir-http` and `@haldir/edge` WASM, with safe default `action = "tarpit_on_canary"` (telemetry-only on automation heuristics, tarpit on invisible DOM honeypot fill, allowlist immune) and `haldir emit-bait --format beacon`.
+- **Multi-Host SNI Reverse Proxy, Health-Checked Pools, Gzip & Automatic ACME v2 TLS (`crates/haldir-core/src/policy/proxy.rs`, `crates/haldir-http/src/{proxy_pool.rs,tls_sni.rs,acme_csr.rs,acme_store.rs,acme.rs,compress.rs,proxy_runtime.rs}`, `crates/haldir-cli/src/sandbox.rs`):**
+  - Opt-in `[[http.proxy.routes]]` virtual-host routing (`exact > *.domain > *`), active + passive health-checked round-robin upstream pools, opt-in gzip response compression, and live `SIGHUP` route/TLS hot-reload while preserving 100% compatibility with legacy single `upstream_url` and `mode = "forward_auth"`.
+  - Dynamic `SniCertStore` (`aws-lc-rs` TLS 1.3 `X25519MLKEM768`) + pure-Safe-Rust RFC 8555 ACME v2 HTTP-01 client & PKCS#10 DER CSR generator (`ES256` on `aws-lc-rs`, zero external CSR crates, zero `ring`), atomic `0600` PEM storage, live SNI hot-swap, and Linux Landlock `ABI::V5` RW allowlisting for `acme.storage_dir`.
+- **Zero-Proxy-Edit `haldir watch` Access-Log Tailer (`crates/haldir-core/src/watch_log.rs`, `crates/haldir-cli/src/{watch_tail.rs,watch_detect.rs,watch_cmd.rs}`):**
+  - Auto-detects Caddy JSON and Nginx/Apache Combined access logs with rotation-safe inode + copytruncate tailing, enforcing durable SQLite WAL bans while honoring `allowlist_cidrs`, `shadow_mode`, and `LoginPathClass::ObserveOnly` (`/xmlrpc.php`).
+- **Fuzzing & Toolchain:**
+  - Added 2 new `libfuzzer-sys` targets (`fuzz_beacon`, `fuzz_watch_log` — **19 targets total**, enforced in CI).
+  - Standardized JS packages (`packages/haldir-edge`, `packages/haldir-beacon`) on Bun (`bun install`, `bun run build`, `bun test`).
+
 ## [0.3.29] - 2027-01-02
 
 Anti-AI WordPress user-enumeration decoy fidelity (closing all 3 live red-team tells surfaced during a 45-technique DeepSeek V4.1 Flash evaluation on `modernist-shop.com`) and Kani `HttpConfig` harness sync.
