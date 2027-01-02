@@ -31,6 +31,7 @@ pub fn render_markdown(report: &ForensicReport) -> String {
     let _ = writeln!(out, "- **Actor Filter:** `{}`\n", sanitize_inline(filter_label));
 
     write_summary_section(&mut out, report);
+    super::mitre::write_mitre_section(&mut out, &report.mitre_coverage);
     write_campaigns_section(&mut out, &report.coordinated_campaigns);
     write_passed_keys_section(&mut out, &report.passed_keys);
     write_timelines_section(&mut out, &report.timelines);

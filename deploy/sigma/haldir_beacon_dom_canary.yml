@@ -1,0 +1,25 @@
+title: Haldir Browser Beacon DOM Canary or Headless Automation Trip
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000006
+status: stable
+description: Detects an AI browser agent (Playwright, Puppeteer, CDP) interacting with an invisible @haldir/beacon DOM honeypot or emitting verified automation signals.
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        reason|contains:
+            - 'beacon:'
+            - 'dom_canary'
+    condition: selection
+falsepositives:
+    - Accessibility tools should never touch aria-hidden/tabindex=-1 off-screen DOM canaries
+level: medium
+tags:
+    - attack.reconnaissance
+    - attack.t1595.002
+    - atlas.aml_t0040
+    - d3fend.d3_nta

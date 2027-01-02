@@ -45,7 +45,9 @@ A daemon that already has a database or `haldir-node.key` at that path below its
 | `haldir top` | Live screen with one row for each attacker, one frame for scripts (`--once`), or a demo without any LLM (`--demo`). See [Live screen](#top) | `--config`, `--metrics-url`, `--sqlite-path`, `--interval-ms 1000`, `--once`, `--demo`, `--demo-steps 90` |
 | `haldir status` | One-shot summary of daemon health, version, Landlock, bans, outbox and telemetry | `--config <path>`, `--json` |
 | `haldir doctor` | Checks the whole setup before and while you run it; changes nothing. What its results mean: [Troubleshooting](../troubleshooting/) | `--config <path>`, `--json` |
-| `haldir report` | Per-attacker kill-chain and SOC ROI report. See [Reports](#report) | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--output` |
+| `haldir report` | Per-attacker kill-chain, MITRE ATT&CK/ATLAS/D3FEND matrix, STIX 2.1, and `ML-DSA-65` forensic bundles. See [Reports](#report) | `--config`, `--sqlite-path`, `--actor`, `--format markdown\|json\|stix2`, `--since-hours 0`, `--limit 5000`, `--fleet`, `--bundle <dir>`, `--output` |
+| `haldir verify-bundle` | Offline fail-closed verification of a BLAKE3 + `ML-DSA-65` forensic bundle exported by `haldir report --bundle` | `<bundle-dir>`, `--pubkey <path>`, `--json` |
+| `haldir mcp` | Native Blue-Team Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for Claude, Cursor, AiSOC and Vigil. See [Blue-Team MCP](#mcp) | `--config <path>`, `--allow-actions` (off by default), `--max-ban-ttl-secs 86400` |
 
 <details>
 <summary>Details: status, doctor and report</summary>
@@ -234,6 +236,7 @@ The control-plane admin listener (`http.admin_listen_addr`, default `127.0.0.1:9
 | `GET /readyz` | Readiness probe for `readinessProbe`: answers `200` with `{"status":"ready"}` once the listener is serving. It runs no dependency checks |
 | `GET /_haldir/admin/bans` | JSON list of the bans currently in memory. `allowlisted: true` marks one that the allowlist overrules |
 | `GET` / `HEAD /_haldir/admin/blocklist.txt` | Authenticated plain-text EDL / URL-Table blocklist (`?family=all\|v4\|v6`, `?verdict=drop\|all`, `?format=plain\|cidr\|nginx\|haproxy`, `ETag`/`304`) for perimeter firewalls and `@haldir/edge` |
+| `GET` / `HEAD /_haldir/admin/stix-bundle.json` | Authenticated, allowlist-filtered STIX 2.1 Threat-Intelligence Bundle (`application/stix+json;version=2.1`, `ETag`/`304`) for MISP, OpenCTI and SIEMs |
 | `POST /_haldir/admin/unban` | Lifts a ban at once (`{"ip":"..."}` or `{"cidr":"2001:db8::/64"}`), signed with `X-Haldir-Signature-256` when `HALDIR_INGEST_SECRET` is set. See below for the answer |
 | `GET /_haldir/admin/bait-snippet` | The live web-bait snippet, for proxy header injection or HTML templates |
 
@@ -300,19 +303,44 @@ A `--config` file that cannot be read or parsed, or a `--sqlite-path` that canno
 
 <span id="report" />
 
-## Reports (`haldir report`)
+## Reports & forensic bundles (`haldir report`, `haldir verify-bundle`)
 
-`haldir report` turns the saved audit events into one timeline per attacker (a kill chain), summary numbers for your security team, and campaigns: attacks that belong together across layers or IP addresses. It writes Markdown or JSON.
+`haldir report` turns the saved audit events into one timeline per attacker (a kill chain), a **MITRE ATT&CK / ATLAS / D3FEND** coverage matrix, summary numbers for your security team, and campaigns: attacks that belong together across layers or IP addresses. It writes Markdown, JSON, STIX 2.1 (`--format stix2`), or a tamper-evident PQ-signed forensic evidence bundle (`--bundle <dir>`).
 
-```bash title="Markdown and JSON forensic reports"
+```bash title="Markdown, JSON, STIX 2.1, and ML-DSA-65 signed forensic bundles"
 haldir report --since-hours 24
 haldir report --actor 198.51.100.42 --format json --output ./incident-report.json
+haldir report --format stix2 --fleet --output ./fleet-stix-bundle.json
 haldir report --sqlite-path /var/lib/haldir/haldir.db --limit 10000 --output ./weekly-roi.md
+
+# Export a BLAKE3 hash-chained ledger + NIST FIPS 204 ML-DSA-65 signed evidence bundle
+haldir report --config /etc/haldir/haldir.toml --bundle ./evidence-2027-01-02
+haldir verify-bundle ./evidence-2027-01-02
+haldir verify-bundle ./evidence-2027-01-02 --pubkey /etc/haldir/pinned-forensic.pub
 ```
+
+`--bundle <dir>` writes `report.md`, `report.json`, `stix-bundle.json`, `events.json`, `ledger.json` (BLAKE3 hash chain over every audit record), `manifest.json` (per-file BLAKE3 digests + chain tip), `manifest.sig` (`ML-DSA-65` over domain-separated `haldir-forensic-bundle-v1`), and `manifest.pub`. `haldir verify-bundle` verifies every digest, the hash chain, and the `ML-DSA-65` signature offline (rejecting symlinks, extra files, or tampered artifacts).
 
 Campaigns appear as `## Coordinated Kill-Chain Campaigns` in Markdown and `coordinated_campaigns` in JSON. The correlator (`haldir-core::correlator`) links events across all 7 layers (`http_canary`, `zero_rule_waf`, `internal_api_decoy`, `ssh_honeypot`, `decoy_service`, `kernel_tetragon`, `edge_sentinel`) by canonical IP **or a shared stolen `canary_id`**. A stolen canary replayed from another IP is flagged as a `CRITICAL` campaign.
 
 When `--config` and `--sqlite-path` are omitted, `haldir report` finds `./haldir.toml`, then `/etc/haldir/haldir.toml`. `--limit` defaults to 5000 (capped at 50000). With `--actor` or `--since-hours` the newest 50,000 saved events are searched. If older ones are left out, the report says from when on it is complete.
+
+<span id="mcp" />
+
+## Blue-Team MCP server (`haldir mcp`)
+
+`haldir mcp` exposes Haldir as a native Model Context Protocol (MCP) JSON-RPC 2.0 stdio server so SOC assistants (Claude, Cursor, AiSOC, Vigil, Argus) can query telemetry, explain attackers, run dry-run checks, and (only when explicitly unlocked) execute reversible containment actions.
+
+```bash title="Run Haldir as a read-only or policy-gated Blue-Team MCP server"
+# Safe default: strictly read-only (9 read tools + 2 resources)
+haldir mcp --config /etc/haldir/haldir.toml
+
+# Opt-in write tools with hard TTL cap (24h default, e.g. 1h = 3600s)
+haldir mcp --config /etc/haldir/haldir.toml --allow-actions --max-ban-ttl-secs 3600
+```
+
+- **Read-only by default (9 tools + 2 resources):** `haldir_status`, `haldir_list_bans`, `haldir_explain_ip`, `haldir_search_audit`, `haldir_list_campaigns`, `haldir_mitre_summary`, `haldir_list_canaries`, `haldir_check_request`, `haldir_export_stix`, plus resources `haldir://status` and `haldir://stix-bundle`. Calling any write tool without `--allow-actions` returns JSON-RPC error `-32001`.
+- **Policy-gated reversible actions (`--allow-actions`):** adds `haldir_ban_cidr` (rejects allowlisted CIDRs, loopback, unspecified/link-local supernets such as `0.0.0.0/0`, and any `ttl_secs > max_ban_ttl_secs`), `haldir_unban` (lifts bans live in the running daemon and every enforcer via `unban_target_cmd`), and `haldir_canary_generate`.
 
 <span id="sighup" />
 

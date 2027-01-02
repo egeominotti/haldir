@@ -25,6 +25,7 @@ pub mod error;
 pub mod init;
 mod init_render;
 mod log_queue;
+pub mod mcp_cmd;
 pub mod memory_limit;
 pub mod metrics_persist;
 pub mod ops_cidr;
@@ -94,11 +95,12 @@ pub use check_cmd::{
 };
 pub use cli::{
     BansAction, CanaryAction, CanaryKindArg, Cli, Commands, PeerAction, ReportFormatArg,
-    SandboxArgs, SimModeArg, TetragonAction,
+    SandboxArgs, SimModeArg, TetragonAction, VerifyBundleArgs,
 };
 pub use doctor_cmd::{DoctorCheck, DoctorReport, format_doctor_report, run_doctor};
 pub use error::CliError;
 pub use init::{InitSummary, run_init, run_init_auto};
+pub use mcp_cmd::{McpArgs, McpServerOptions, run_mcp_cli, run_mcp_stdio};
 pub use ops_cidr::{ClusterUnbanOutput, allowlisted_inside_notice, ban_cidr_cmd, unban_target_cluster_cmd, unban_target_cmd};
 pub use ops_cmd::{
     BanListEntry, BansListOutput, RequeueOutput, TestAlertOutput, UnbanOutput, format_bans_table,

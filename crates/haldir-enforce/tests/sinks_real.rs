@@ -559,6 +559,17 @@ async fn test_alert_sink_slack_discord_and_ocsf_v1_1_payloads() {
     assert_eq!(ocsf_drop["src_endpoint"]["ip"].as_str(), Some("203.0.113.55"));
     assert_eq!(ocsf_drop["action"].as_str(), Some("drop_ip"));
     assert_eq!(ocsf_drop["disposition"].as_str(), Some("Blocked"));
+    assert!(
+        ocsf_drop["attacks"]
+            .as_array()
+            .expect("ocsf attacks")
+            .iter()
+            .any(|a| a["technique"]["uid"].as_str() == Some("T1190"))
+    );
+    assert_eq!(
+        ocsf_drop["observables"][0]["value"].as_str(),
+        Some("203.0.113.55")
+    );
 
     let ocsf_revoke: Value = serde_json::from_slice(&captured[3].body).expect("ocsf revoke");
     assert_eq!(ocsf_revoke["class_uid"].as_u64(), Some(2004));
@@ -566,6 +577,20 @@ async fn test_alert_sink_slack_discord_and_ocsf_v1_1_payloads() {
     assert!(ocsf_revoke["src_endpoint"].get("ip").is_none());
     assert_eq!(ocsf_revoke["action"].as_str(), Some("revoke_credential"));
     assert_eq!(ocsf_revoke["disposition"].as_str(), Some("Revoked"));
+    assert!(
+        ocsf_revoke["attacks"]
+            .as_array()
+            .expect("revoke attacks")
+            .iter()
+            .any(|a| a["technique"]["uid"].as_str() == Some("T1552.001"))
+    );
+    assert!(
+        ocsf_revoke["unmapped"]["d3fend"]
+            .as_array()
+            .expect("d3fend")
+            .iter()
+            .any(|v| v.as_str() == Some("D3-DC"))
+    );
 }
 
 #[test]

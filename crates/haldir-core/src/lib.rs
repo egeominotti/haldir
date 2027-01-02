@@ -16,12 +16,18 @@ pub mod enforcement;
 mod enforcement_de;
 pub mod exploit_traps;
 pub mod ja4;
+pub mod ledger;
+pub mod mcp_defender;
+pub mod mcp_defender_tools;
+pub mod mitre;
 mod moment;
 pub mod policy;
 pub mod proxy_v2;
 pub mod router;
 pub mod sentinel;
+pub mod stix;
 pub mod tarpit;
+pub mod threat_intel;
 pub mod vfs;
 pub mod waf;
 pub mod watch_log;
@@ -89,6 +95,21 @@ pub use haldir_sentinel_proto::behavior_kv::{
     encode_behavior_kv_line, parse_behavior_kv_line, sanitize_kv_token,
 };
 pub use ja4::{JA4_LEN, parse_tls_client_hello_ja4};
+pub use ledger::{
+    AuditLedger, LEDGER_GENESIS_HEX, LedgerEntry, LedgerVerifyError, build_audit_ledger,
+    verify_audit_ledger,
+};
+pub use mcp_defender::{
+    ERR_ALLOWLIST_BLOCKED, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
+    ERR_METHOD_NOT_FOUND, ERR_PARSE, ERR_WRITE_DISABLED, MAX_MCP_DEFENDER_LINE_BYTES,
+    MCP_DEFENDER_PROTOCOL_VERSION, McpAccessPolicy, McpJsonRpcRequest, is_write_tool,
+    mcp_error_response, mcp_initialize_result, mcp_ok_response, mcp_tool_text_result,
+    parse_mcp_defender_request, validate_mcp_ban_cidr,
+};
+pub use mcp_defender_tools::{defender_resources_list, defender_tools_list};
+pub use mitre::{
+    MitreFramework, MitreRef, classify_action_mitre, classify_audit_mitre, classify_campaign_mitre,
+};
 pub use moment::Moment;
 pub use policy::{
     AcmeConfig, BeaconConfig, BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError,
@@ -110,6 +131,12 @@ pub use sentinel::{
     VerdictTrigger, WireError, apply_response_status_flags, extract_static_features,
     sign_verdict_mac, status_flags_for_http_code, validate_sentinel_verdict, verify_verdict_mac,
 };
+pub use stix::{StixBundleInput, render_stix_bundle};
+pub use threat_intel::{
+    MAX_THREAT_INTEL_BODY_BYTES, MAX_THREAT_INTEL_FEED_ENTRIES, MAX_THREAT_INTEL_FEEDS,
+    ParsedThreatIntelFeed, ThreatIntelAction, ThreatIntelFeedConfig, parse_threat_intel_feed,
+    validate_threat_intel_feeds,
+};
 pub use tarpit::{
     CamouflageProfile, CognitiveTarpit, MazeTemplate, OverThinkPuzzle,
     PassiveOnlySanitizer, SafeDeceptionPayload, SanitizerViolation, SinkActorId, SinkPayload,
@@ -124,12 +151,13 @@ pub use vfs::{
     ShellHost, VirtualFs, Visit, detect_lateral_movement_command, validate_overlay_write,
 };
 pub use waf::{
-    AdaptiveRateGuard, LoginAttemptGuard, LoginPathClass, MAX_FIELD_SCAN_BYTES,
+    AdaptiveRateGuard, AiGuardConfig, DEFAULT_AI_GUARD_MAX_SCAN_BYTES, LoginAttemptGuard,
+    LoginPathClass, MAX_AI_GUARD_PATHS, MAX_AI_GUARD_SCAN_BYTES, MAX_FIELD_SCAN_BYTES,
     MAX_LOGIN_TRACKED_IPS, MAX_RATE_TRACKED_IPS, MAX_SCRIPT_PROBE_IPS, ResponseLeakFinding,
     ResponseLeakKind, ScriptProbeGuard, WafFinding, WafFindingKind, WafRequestView,
-    classify_login_submission, detect_protocol_anomaly, inspect_request, inspect_request_checked,
-    inspect_response_leak, is_binary_mime, is_clean_static_asset_request,
-    is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, opens_json,
-    script_probe_path_hash, script_probe_slot,
+    classify_login_submission, detect_protocol_anomaly, inspect_ai_guard, inspect_request,
+    inspect_request_checked, inspect_response_leak, is_binary_mime, is_clean_static_asset_request,
+    is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, matches_ai_guard_path,
+    opens_json, script_probe_path_hash, script_probe_slot,
 };
 pub use watch_log::{ParsedAccessLog, WatchLogFormat, parse_access_log_line};

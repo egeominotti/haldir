@@ -7,9 +7,9 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use haldir_core::policy::MAX_WAF_INSPECT_POST_BODY_BYTES;
 use haldir_core::{
-    HaldirConfig, LoginPathClass, WafFinding, WafFindingKind, WafMode, WafRequestView,
-    inspect_request_checked, is_clean_static_asset_request, is_path_excluded,
-    is_suspicious_secret_path, script_probe_path_hash, script_probe_slot,
+    HaldirConfig, LoginPathClass, MAX_AI_GUARD_SCAN_BYTES, WafFinding, WafFindingKind, WafMode,
+    WafRequestView, inspect_request_checked, is_clean_static_asset_request, is_path_excluded,
+    is_suspicious_secret_path, matches_ai_guard_path, script_probe_path_hash, script_probe_slot,
 };
 
 use crate::auth_check::{block_response, tarpit_response};
@@ -101,7 +101,15 @@ pub(crate) async fn maybe_inspect_inline_request(
     let (inspect_limit, inspect_multipart, observe_only, skip) = {
         let policy = state.policy();
         let skip = !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(req.uri().path(), &policy.waf.exclude_paths);
-        (policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES), policy.waf.inspect_multipart, policy.shadow_mode || policy.waf.mode == WafMode::Detect, skip)
+        let base_limit = policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES);
+        let effective_limit = if policy.waf.ai_guard.enabled
+            && matches_ai_guard_path(req.uri().path(), &policy.waf.ai_guard.paths)
+        {
+            base_limit.max(policy.waf.ai_guard.max_scan_bytes).min(MAX_AI_GUARD_SCAN_BYTES)
+        } else {
+            base_limit
+        };
+        (effective_limit, policy.waf.inspect_multipart, policy.shadow_mode || policy.waf.mode == WafMode::Detect, skip)
     };
     if skip { return Ok(req); }
 

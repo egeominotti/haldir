@@ -155,7 +155,7 @@ fn symbolic_inline_policy(allow_net: Ipv4Net) -> HaldirConfig {
             ipv6_prefix_ban_len: None,
             outbox_max_attempts: 1,
             outbox_initial_backoff_ms: 1,
-            outbox_max_backoff_ms: 1,
+            outbox_max_backoff_ms: 1, threat_intel_feeds: Vec::new(),
         },
         tetragon: crate::policy::TetragonConfig {
             enabled: false,

@@ -24,6 +24,7 @@ mod behavior_open;
 mod behavior_writer;
 mod begin;
 mod blocklist_feed;
+mod stix_feed;
 mod body_label;
 mod bound_body;
 pub mod auth_check;

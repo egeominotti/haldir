@@ -225,6 +225,19 @@ Each `login_*` list takes at most 64 entries: a bare name (`"login"`) or a full 
 
 </details>
 
+### `[waf.ai_guard]`
+
+Opt-in zero-LLM prompt injection, Unicode smuggling and MCP tool-poisoning guard. Every key reloads on `SIGHUP`. See [AI/LLM & MCP firewall](../zero-rule-waf/#ai-guard).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Turns `[waf.ai_guard]` on (requires `[waf] enabled = true`) |
+| `paths` | string list | `["/v1/chat/completions", "/v1/messages", "/v1/responses", "/api/generate", "/api/chat", "/mcp"]` | Canonicalized endpoint prefixes inspected (max `32`, no blank entries) |
+| `detect_unicode_smuggling` | bool | `true` | Catches raw UTF-8 and JSON-escaped (`\uXXXX` / `\udb40\udcXX`) Unicode Tag, BiDi override, and zero-width smuggling |
+| `detect_prompt_injection` | bool | `true` | Catches chat-template role-token smuggling and compound system-prompt exfiltration |
+| `detect_mcp_tool_poisoning` | bool | `true` | Catches `<IMPORTANT>` exfiltration directives and cross-tool shadowing |
+| `max_scan_bytes` | integer | `32768` | Bounded body bytes scanned (`1` to `65536`; raises body inspect limit on configured AI paths) |
+
 ## `[ssh]`
 
 The fake SSH server, a honeypot that plays an Ubuntu machine. It is **on by default** on port 2222. See [Parallel deception](../parallel-deception/#parallel-deception).
@@ -330,6 +343,20 @@ Where bans go beyond Haldir itself: the OS firewall, Linux XDP, webhooks, alerts
 | `outbox_max_backoff_ms` | integer | `60000` | Longest retry delay. At least `outbox_initial_backoff_ms` |
 
 </details>
+
+### `[[enforce.threat_intel_feeds]]`
+
+Opt-in inbound Threat-Intel EDL / IP-blocklist feeds (FireHOL, Spamhaus DROP, MISP, plain CIDR lists; max `16` feeds) loaded into an isolated lock-free `BanTable` snapshot. Needs a restart. See [EDL, STIX 2.1 & Inbound Feeds](../waf-sinks/#outbox-sinks).
+
+| Key | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | string | `""` | Non-empty feed label for logs and metrics |
+| `url` | string | `""` | `https://` feed URL (`http://` allowed for loopback hosts without userinfo only) |
+| `token_env` | string | unset | Optional environment variable (or `{VAR}_FILE`) sent as `Authorization: Bearer <token>` |
+| `poll_interval_secs` | integer | `900` | Refresh interval in seconds (minimum `10`) |
+| `action` | string | `"tarpit"` | Action for matched entries: `"tarpit"` or `"drop"` |
+| `max_entries` | integer | `10000` | Hard cap on accepted entries per feed (`1` to `100000`) |
+| `ttl_secs` | integer | `3600` | Entry TTL in seconds (must be above `0`) |
 
 ## `[observability]`
 

@@ -1,6 +1,10 @@
+pub mod bundle;
 mod events;
 pub mod fleet;
+mod helpers;
+pub mod mitre;
 pub mod render;
+pub(crate) mod stix;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -8,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use haldir_core::{
-    ActorClass, ActorKey, AuditRecord, CanaryId, CanaryKind, ContainmentState, CoordinatedCampaign,
-    EnforcementAction, EnforcementCommand, HaldirConfig, canonical_ip, correlate_linked_records,
+    ActorClass, ActorKey, AuditRecord, CanaryId, ContainmentState, CoordinatedCampaign,
+    EnforcementAction, HaldirConfig, correlate_linked_records,
 };
 use haldir_storage::SqliteStore;
 use serde::Serialize;
@@ -18,8 +22,13 @@ use crate::cli::ReportFormatArg;
 use crate::config_lookup::locate_config;
 use crate::error::CliError;
 
+use helpers::{
+    actor_class_rank, canonical_actor, enforcement_matches_actor, enforcement_matches_filter,
+    is_credential_revocation,
+};
+pub use mitre::MitreCoverageEntry;
 pub use render::{render_json, render_markdown};
-use render::{actor_class_label, canary_kind_label, containment_label, encode_hex, format_active_action, format_actor, format_canary_ref, format_utc_iso8601};
+use render::{actor_class_label, canary_kind_label, containment_label, format_active_action, format_actor, format_canary_ref, format_utc_iso8601};
 
 const MS_PER_HOUR: u64 = 3_600_000;
 
@@ -44,6 +53,8 @@ pub struct ForensicReport {
     pub actor_filter: Option<String>,
     pub summary: ReportSummary,
     pub coordinated_campaigns: Vec<CoordinatedCampaign>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitre_coverage: Vec<MitreCoverageEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub passed_keys: Vec<crate::planted_keys::HandOver>,
     pub timelines: Vec<ActorTimeline>,
@@ -129,11 +140,13 @@ pub fn run_report(opts: ReportOptions) -> Result<String, CliError> {
     let report = build_forensic_report(&store, &db_path.display().to_string(), &opts, now_ms);
     let _ = store.close();
     let report = report?;
-    let rendered = match opts.format { ReportFormatArg::Markdown => render_markdown(&report), ReportFormatArg::Json => render_json(&report)? };
+    let rendered = match opts.format {
+        ReportFormatArg::Markdown => render_markdown(&report),
+        ReportFormatArg::Json => render_json(&report)?,
+        ReportFormatArg::Stix2 => stix::render_stix2_for_db(&db_path, opts.config_path.as_deref(), now_ms, opts.limit)?,
+    };
     if let Some(out_path) = opts.output.as_deref() {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?;
-        }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::create_dir_all(parent).map_err(|err| CliError::io(parent, err))?; }
         fs::write(out_path, &rendered).map_err(|err| CliError::io(out_path, err))?;
     }
     Ok(rendered)
@@ -167,6 +180,7 @@ pub fn build_forensic_report_with_extra_audits(
     let passed_keys = events::passed_keys(store, &all_uses, cutoff_ms, filter_lower.as_deref())?;
     let links: Vec<_> = passed_keys.iter().map(|one| (one.taken_by, one.used_by)).collect();
     let coordinated_campaigns = correlate_linked_records(&raw_audits, &links);
+    let mitre_coverage = mitre::summarize_mitre_coverage(&raw_audits);
     let (mut total_events, mut shadow_events, mut waf_bridge_events, mut exploit_trap_events) = (0, 0, 0, 0);
     let (mut revoked_ids, mut revoked_untagged, mut buckets) = (HashSet::<CanaryId>::new(), 0usize, HashMap::<ActorKey, ActorBucket>::new());
 
@@ -236,7 +250,7 @@ pub fn build_forensic_report_with_extra_audits(
         outbox_delivered: counts.outbox_delivered, outbox_dead_letter: counts.outbox_dead_letter, defender_llm_calls: counts.llm_calls,
         shadow_events, coordinated_campaigns: coordinated_campaigns.len(), unreadable_events, complete_since_ms: saved.complete_since_ms,
     };
-    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, passed_keys, timelines })
+    Ok(ForensicReport { generated_at_ms: now_ms, sqlite_path: sqlite_label.to_owned(), window_hours: opts.since_hours, actor_filter, summary, coordinated_campaigns, mitre_coverage, passed_keys, timelines })
 }
 
 fn resolve_sqlite_path(explicit_sqlite: Option<&Path>, explicit_config: Option<&Path>) -> Result<PathBuf, CliError> {
@@ -246,48 +260,4 @@ fn resolve_sqlite_path(explicit_sqlite: Option<&Path>, explicit_config: Option<&
     let parsed = HaldirConfig::from_toml(&raw).map_err(|e| CliError::Config(format!("invalid config `{}`: {e}", cfg_path.display())))?;
     let p = PathBuf::from(&parsed.storage.sqlite_path);
     Ok(if p.is_absolute() { p } else { cfg_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).join(p) })
-}
-
-fn canonical_actor(actor: &ActorKey) -> ActorKey {
-    match actor {
-        ActorKey::Ip(ip) => ActorKey::Ip(canonical_ip(*ip)),
-        ActorKey::Session { ip, fingerprint } => ActorKey::Session { ip: canonical_ip(*ip), fingerprint: *fingerprint },
-        ActorKey::Workload { cluster, namespace, pod, pod_ip } => ActorKey::Workload { cluster: cluster.clone(), namespace: namespace.clone(), pod: pod.clone(), pod_ip: pod_ip.map(canonical_ip) },
-    }
-}
-
-fn enforcement_matches_actor(cmd: &EnforcementCommand, actor: &ActorKey, canaries: &HashSet<CanaryId>) -> bool {
-    match &cmd.action {
-        EnforcementAction::DropIp { ip, .. } => actor.ip() == Some(canonical_ip(*ip)),
-        EnforcementAction::DropCidr { cidr, .. } | EnforcementAction::TarpitCidr { cidr, .. } => {
-            actor.ip().is_some_and(|ip| cidr.contains(&canonical_ip(ip)))
-        }
-        EnforcementAction::TarpitIp { actor: t, .. } => { let t = canonical_actor(t); t == *actor || matches!(t, ActorKey::Ip(ip) if actor.ip() == Some(ip)) }
-        EnforcementAction::RevokeCredential { canary_id, .. } => canaries.contains(canary_id),
-        EnforcementAction::IsolateWorkload { namespace, pod, .. } => matches!(actor, ActorKey::Workload { namespace: ns, pod: p, .. } if ns == namespace && p == pod),
-        EnforcementAction::AuditOnly { .. } => false,
-    }
-}
-
-fn enforcement_matches_filter(cmd: &EnforcementCommand, needle: &str, matched: &HashSet<CanaryId>) -> bool {
-    match &cmd.action {
-        EnforcementAction::DropIp { ip, .. } => canonical_ip(*ip).to_string().to_ascii_lowercase().contains(needle),
-        EnforcementAction::DropCidr { cidr, .. } | EnforcementAction::TarpitCidr { cidr, .. } => {
-            cidr.trunc().to_string().to_ascii_lowercase().contains(needle)
-        }
-        EnforcementAction::TarpitIp { actor, .. } => format_actor(actor).to_ascii_lowercase().contains(needle),
-        EnforcementAction::RevokeCredential { canary_id, .. } => matched.contains(canary_id) || encode_hex(&canary_id.0).contains(needle),
-        EnforcementAction::IsolateWorkload { namespace, pod, .. } => format!("pod:{namespace}/{pod}").to_ascii_lowercase().contains(needle),
-        EnforcementAction::AuditOnly { .. } => false,
-    }
-}
-
-fn is_credential_revocation(ev: &AuditRecord, decision_lower: &str) -> bool {
-    !ev.shadow_mode && (matches!(ev.action, Some(EnforcementAction::RevokeCredential { .. })) || decision_lower.contains("revoke")
-        || (matches!(ev.canary_kind, Some(CanaryKind::AwsAccessKey | CanaryKind::BearerToken | CanaryKind::ApiKey | CanaryKind::SshPubKey))
-            && matches!(ev.containment, ContainmentState::Blocked | ContainmentState::Tarpitted)))
-}
-
-const fn actor_class_rank(c: ActorClass) -> u8 {
-    match c { ActorClass::Unknown => 0, ActorClass::Benign => 1, ActorClass::Scanner => 2, ActorClass::HumanAttacker => 3, ActorClass::AiAgent => 4 }
 }

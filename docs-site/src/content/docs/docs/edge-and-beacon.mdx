@@ -10,7 +10,7 @@ import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 Two opt-in additions extend Haldir beyond a Linux VPS without changing how existing deployments work:
 
-- **`@haldir/edge`:** runs Haldir's TLA+/Kani-verified `haldir-core` directly inside **Cloudflare Workers**, **Vercel Edge**, **Next.js Middleware**, **Bun**, **Deno**, or **Node.js** via WebAssembly (`~809 KiB` release `.wasm`, zero `unsafe`, zero runtime dependencies).
+- **`@haldir/edge`:** runs Haldir's TLA+/Kani-verified `haldir-core` directly inside **Cloudflare Workers**, **Vercel Edge**, **Next.js Middleware**, **Bun**, **Deno**, or **Node.js** via WebAssembly (`~815 KiB` release `.wasm`, zero `unsafe`, zero runtime dependencies).
 - **`@haldir/beacon`:** a strictly passive, **`3.48 KB`** (`1.56 KB` gzip), zero-cookie, zero-PII browser micro-sensor that exposes headless Playwright/Puppeteer/CDP automation and invisible DOM honeypot trips — working identically on both native `haldir` servers and `@haldir/edge`.
 
 Both packages are built and tested with **Bun** inside the same repository (`packages/haldir-edge`, `packages/haldir-beacon`).
@@ -30,6 +30,7 @@ Use `@haldir/edge` on hosted or serverless stacks where you do not have root acc
 | Polymorphic web canaries & stealth `Link`/`X-Request-Id` headers | Yes | Stateless HMAC/BLAKE3 tokens, per-node prefixes |
 | Exploit traps & WordPress user-enumeration decoys | Yes | Includes `/users/{id}`, `/users/me` (`401`), `/?rest_route=`, `/wp-sitemap-users-*.xml` (`404`) |
 | Zero-Rule WAF (SQLi/XSS/Shell/XXE/SSTI/NoSQLi + bounded guards) | Yes | Honors `allowlistCidrs` (with IPv4-mapped IPv6 normalization) and `/xmlrpc.php` `ObserveOnly` |
+| AI/LLM & MCP Firewall (`aiGuardEnabled`) | Yes | Zero-LLM prompt injection, raw & JSON-escaped Unicode Tag/BiDi smuggling, and MCP tool poisoning |
 | Zero-LLM maze & Cognitive Goal-Sink (`tarpitSink`) | Yes | Per-node `SinkWords` across query + JSON/form `POST`, sanitized by `PassiveOnlySanitizer` |
 | Streaming Response DLP (`dlpEnabled`) | Yes | Inspects text, JSON, and `image/svg+xml`; skips SSE and binary; cancels upstream stream on `502` |
 | Browser Beacon (`beaconEnabled`) | Yes | Serves `b.js`, mints signed nonces `/n`, evaluates telemetry `/t` |

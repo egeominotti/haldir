@@ -59,6 +59,20 @@ pub(crate) const SENSITIVE_HOST_FILES: &[&str] = &[
     "/root/.ssh/",
 ];
 
+/// Linux persistence targets from SigmaHQ Linux rules (`T1574.006`, `T1548.003`, `T1053.003`,
+/// `T1543.002`, `T1098.004`). Monitored ONLY on write/create flags (`O_WRONLY|O_RDWR|O_CREAT`)
+/// via `sys_openat` so normal `ld.so` startup reads of `/etc/ld.so.preload` never false-positive.
+pub(crate) const LINUX_PERSISTENCE_WRITE_FILES: &[&str] = &[
+    "/etc/ld.so.preload",
+    "/etc/sudoers",
+    "/etc/sudoers.d/",
+    "/etc/cron.d/",
+    "/etc/crontab",
+    "/var/spool/cron/",
+    "/etc/systemd/system/",
+    "/root/.ssh/authorized_keys",
+];
+
 pub(crate) const WEBSHELL_EXTENSIONS: &[&str] = &[
     ".php", ".phtml", ".phar", ".php5", ".php7", ".pht", ".js", ".mjs", ".py", ".so", ".cgi", ".sh",
 ];

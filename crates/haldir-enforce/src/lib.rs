@@ -18,6 +18,7 @@ mod round;
 mod save;
 mod signing_secrets;
 pub mod sinks;
+pub mod threat_intel_sync;
 mod time_left;
 mod together;
 pub mod webhook;
@@ -56,6 +57,7 @@ pub use sinks::{
     PeerCallOutcome, PeerMeshClient, PeerSyncEnforcer, PeerSyncEnvelope, PeerTlsClientConfig,
     compute_v2_hmac_header,
 };
+pub use threat_intel_sync::{ThreatIntelSyncStats, ThreatIntelSyncWorker};
 pub use webhook::{
     HEADER_IDEMPOTENCY_KEY, HEADER_SIGNATURE_256, HEADER_SIGNATURE_ML_DSA_65, WebhookEnforcer,
     WebhookEnforcerConfig, compute_hmac_sha256_header, verify_hmac_sha256_header,

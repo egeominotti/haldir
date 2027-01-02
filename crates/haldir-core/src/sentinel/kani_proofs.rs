@@ -135,7 +135,7 @@ fn symbolic_sentinel_policy(
             ipv6_prefix_ban_len,
             outbox_max_attempts: 1,
             outbox_initial_backoff_ms: 1,
-            outbox_max_backoff_ms: 1,
+            outbox_max_backoff_ms: 1, threat_intel_feeds: Vec::new(),
         },
         tetragon: crate::policy::TetragonConfig {
             enabled: false,

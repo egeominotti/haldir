@@ -161,7 +161,7 @@ Each fake response carries a registered AWS-style `AKIA` key pair and a stateles
 
 ### What is inspected
 
-A single-pass `aho-corasick` SIMD prefilter (AVX2/NEON `Teddy`, 56 patterns, no heap allocations, ~420 ns per clean request) scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL` and `X-Requested-With`. It reads the first 64 KiB of the URI and of each header (8 KiB of the path for file names), after up to 3 rounds of percent-decoding. Hits are counted in `haldir_exploit_traps_total{kind}`.
+A single-pass `aho-corasick` SIMD prefilter (AVX2/NEON `Teddy`, 61 patterns, no heap allocations, ~420 ns per clean request) scans the request URI plus `User-Agent`, `Referer`, `Authorization`, `Cookie`, `Origin`, `Accept-Language`, `X-Api-Version`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Original-URL` and `X-Requested-With`. It reads the first 64 KiB of the URI and of each header (8 KiB of the path for file names), after up to 3 rounds of percent-decoding. Hits are counted in `haldir_exploit_traps_total{kind}`.
 
 | Metric `kind` | Probe Family | Passive `200 OK` Decoy |
 | --- | --- | --- |
@@ -170,7 +170,8 @@ A single-pass `aho-corasick` SIMD prefilter (AVX2/NEON `Teddy`, 56 patterns, no 
 | `shellshock` | `() { :;};`, `() { :; };` | `text/plain` staging environment variables |
 | `php_wrapper` | `php://filter`, `php://input`, `expect://`, `data://text/plain;base64,` | `text/plain` staging environment variables |
 | `structural_sqli` | `pg_sleep(`, `waitfor delay`, `extractvalue(`, `updatexml(`, `benchmark(`, `load_file(`, `into outfile`, `and\|or\|select sleep(`, `wp_users`, or `UNION SELECT` + catalog markers | JSON service-account query rows |
-| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)`, ThinkPHP (`\think\app/invokefunction`) | `text/plain` staging environment variables |
+| `command_injection_gadget` | `Runtime.getRuntime().exec`, `__import__('os').system`, `eval($_POST`, `shell_exec(`, `passthru(`, `subprocess.Popen(`, `T(java.lang.Runtime)`, ThinkPHP (`\think\app/invokefunction`), F5 BIG-IP `/mgmt/tm/util/bash` | `text/plain` staging environment variables |
+| `oast_callback_probe` | Out-of-band interaction / SSRF callback domains (`oast.pro`, `oast.live`, `oast.site`, `oast.online`, `oast.fun`, `oast.me`, `interact.sh`, `oastify.com`, `burpcollaborator.net`, `canarytokens.com`, `dnslog.cn`, `ceye.io`) verified on strict DNS label boundaries | `text/plain` staging environment variables |
 | `path_traversal_lfi` | `../etc/passwd`, `/etc/passwd`, `/etc/shadow`, `/proc/self/environ`, `/windows/win.ini`, `/winnt/win.ini`, `\boot.ini`, `../wp-config.php` | `text/plain` staging configuration file |
 | `ssti_template` | `{{7*7}}`, `${7*7}`, `#{7*7}`, `{{''.__class__`, `{{config.items()}}`, `freemarker.template.utility.Execute` | `text/plain` staging environment variables |
 | `xxe_entity` | `<!ENTITY`, `SYSTEM "file://` | `text/plain` staging environment variables |
@@ -273,7 +274,7 @@ block drop in quick from <haldir_blocked>
 Pair it with [`haldir canary plant`](../parallel-deception/#3-host-canary-files-haldir-canary-plant) and the policies in `deploy/tetragon/`:
 
 - **`deploy/tetragon/haldir-kernel-deception.yaml`** hooks `security_file_open` to see reads of `/etc/haldir-canary/`, `/srv/haldir-canary/`, `/etc/shadow`, `/root/.ssh/` and the planted file names (`.env.production.bak`, `database.yml`, `id_ed25519_prod*`), and `security_bprm_check` to see recon and pivot programs after a break-in (`/nmap`, `/masscan`, `/nc`, `/ncat`, `/socat`, `/hydra`, `/redis-cli`, `/psql`, `/mysql`), including the files that `nc` and `mysql` link to on Debian and Ubuntu (`/nc.openbsd`, `/nc.traditional`, `/mariadb`). It only reports, with `(binary, pid, uid)`, and never isolates a workload by itself.
-- **`haldir tetragon emit-rce-policy --auto-detect`** (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) writes a policy for your backends. `--mode detect` (the default) only reports. `--mode enforce` kills with `SIGKILL` in the kernel: 0-day RCE shell and dropper spawns, execution from `/tmp`, `/dev/shm` and `/memfd:`, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation and webshell drops. Run `--auto-detect` while your services are up. The E2E suites saw 0% false positives across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn (with `CAP_SYS_ADMIN NotIn`), Nginx, Caddy, Apache2, Java OpenJDK 21 and Ruby 3.3.
+- **`haldir tetragon emit-rce-policy --auto-detect`** (or `deploy/tetragon/haldir-anti-rce-privesc.yaml`) writes a policy for your backends. `--mode detect` (the default) only reports. `--mode enforce` kills with `SIGKILL` in the kernel: 0-day RCE shell and dropper spawns, execution from `/tmp`, `/dev/shm` and `/memfd:`, fileless `sys_execve`/`sys_execveat` (`/proc/self/fd/`, `/dev/fd/`), OpenJDK `jspawnhelper` escapes, `ptrace`, `setuid(0)` escalation, webshell drops, and also monitors write-only `sys_openat` (`Mask: "67"`) Linux persistence tampering (`/etc/ld.so.preload`, `/etc/sudoers*`, `/etc/cron.d/`, `/etc/crontab`, `/var/spool/cron/`, `/etc/systemd/system/`, `/root/.ssh/authorized_keys`). Run `--auto-detect` while your services are up. The E2E suites saw 0% false positives across PHP-FPM 8.4, Node.js V8, Python Gunicorn/Uvicorn (with `CAP_SYS_ADMIN NotIn`), Nginx, Caddy, Apache2, Java OpenJDK 21 and Ruby 3.3.
 
 <Aside type="caution" title="Soak in detect mode before enforce">
 `enforce` also kills the shell that PHP `mail()`/`exec()` runs. Shells of a Node.js service started through `npm`/`yarn`/`pnpm`/`pm2` are not killed.
@@ -389,31 +390,42 @@ peer_anti_entropy_secs = 300                            # boot-time + periodic a
 peer_self_heal_dead_letters = true                      # auto-requeue unexpired dead-letters when offline peers recover
 ```
   </TabItem>
-  <TabItem label="EDL / Perimeter Feed">
-Serves a deterministic, allowlist-safe plain-text IP/CIDR blocklist on `GET` and `HEAD /_haldir/admin/blocklist.txt` (on `http.admin_listen_addr`) with `ETag` / `If-None-Match` (`304 Not Modified`) caching — ready for **OPNsense URL Table Aliases**, **pfSense pfBlockerNG**, **MikroTik `/tool/fetch`**, **Palo Alto EDL**, **FortiGate Threat Feeds**, **HAProxy ACLs**, and **Nginx `deny` includes**.
+  <TabItem label="EDL, STIX 2.1 & Inbound Feeds">
+**Outbound EDL & STIX 2.1 feeds (on `http.admin_listen_addr`):**
 
-- **Safety guarantees:** allowlisted IPs, IPv4-mapped IPv6 aliases, banned supernets containing any allowlisted IP, and NAT-isolated session bans are strictly excluded. By default (`?verdict=drop`) tarpitted AI agents are excluded too, preserving `InvTarpitReachable` on upstream firewalls; pass `?verdict=all` only if you want upstream L3/L4 drop of tarpitted IPs as well.
-- **Query parameters:** `?family=all|v4|v6` (default `all`), `?verdict=drop|all` (default `drop`), `?format=plain|cidr|nginx|haproxy` (default `plain`), `?comments=0|1` (default `0`). Unknown or malformed values fail closed with `400`.
-- **Least-privilege authentication:** configure `http.blocklist_feed_token_env` (supports `<NAME>_FILE` inside Linux Landlock `ABI::V5` and rotates live on `SIGHUP`) to authenticate perimeter pullers with `Authorization: Bearer <token>` or `Authorization: Basic` (`<any-user>:<token>`). This read-only token is rejected (`401`) on `/_haldir/admin/unban`, `/_haldir/admin/bans`, and `/_haldir/ingest/*`. Optionally restrict non-loopback pullers with `http.blocklist_feed_allowed_cidrs`.
+- `GET` / `HEAD /_haldir/admin/blocklist.txt` serves a deterministic, allowlist-safe plain-text IP/CIDR blocklist with `ETag`/`304` for **OPNsense**, **pfSense**, **MikroTik**, **Palo Alto EDL**, **FortiGate**, **HAProxy**, **Nginx**, and `@haldir/edge`. Query parameters: `?family=all|v4|v6`, `?verdict=drop|all` (default `drop`, preserving `InvTarpitReachable`), `?format=plain|cidr|nginx|haproxy`, `?comments=0|1`.
+- `GET` / `HEAD /_haldir/admin/stix-bundle.json` serves a deterministic, allowlist-filtered **STIX 2.1** Threat-Intelligence Bundle (`application/stix+json;version=2.1`, `ETag`/`304`) for **MISP**, **OpenCTI**, and SIEMs (also available offline via `haldir report --format stix2`).
+- **Least-privilege authentication:** set `http.blocklist_feed_token_env` (supports `<NAME>_FILE` inside Landlock `ABI::V5` and rotates live on `SIGHUP`) for Bearer/Basic access; rejected (`401`) on `/_haldir/admin/unban`, `/_haldir/admin/bans`, and `/_haldir/ingest/*`. Restrict non-loopback pullers with `http.blocklist_feed_allowed_cidrs`.
 
-```toml title="haldir.toml (authenticated EDL / URL-Table blocklist feed)"
+**Inbound Threat-Intel EDL Sync (`[[enforce.threat_intel_feeds]]`):**
+
+Pull external FireHOL `.netset`, Spamhaus DROP, MISP, or plain IP/CIDR feeds directly into an isolated lock-free `BanTable` `feed_rules` snapshot. Allowlisted CIDRs, loopback, unspecified/link-local supernets (`0.0.0.0/0`, `127.0.0.0/8`, `::/0`, `fe80::/10`) are rejected unconditionally (proven by the 24th Kani proof), and feed refreshes never interfere with or tombstone local Haldir bans.
+
+```toml title="haldir.toml (outbound EDL/STIX + inbound Threat-Intel EDL sync)"
 [http]
 admin_listen_addr = "10.0.0.10:9090" # private management / WireGuard / Tailscale interface
 blocklist_feed_token_env = "HALDIR_BLOCKLIST_FEED_TOKEN"
-blocklist_feed_allowed_cidrs = ["10.0.0.1/32"] # OPNsense / pfSense / MikroTik management IP
+blocklist_feed_allowed_cidrs = ["10.0.0.1/32"]
+
+[[enforce.threat_intel_feeds]]
+name = "firehol-level1"
+url = "https://iplists.firehol.org/files/firehol_level1.netset"
+poll_interval_secs = 900 # min 10s
+action = "tarpit"        # "tarpit" | "drop"
+max_entries = 10000      # 1..=100000
+ttl_secs = 3600
 ```
 
-```bash title="Pull IPv4 CIDR feed (OPNsense / pfSense / MikroTik / FortiGate) with ETag caching"
+```bash title="Pull EDL or STIX 2.1 bundle with ETag caching"
 curl -fsS -H "Authorization: Bearer $HALDIR_BLOCKLIST_FEED_TOKEN" \
   "http://10.0.0.10:9090/_haldir/admin/blocklist.txt?family=v4&format=cidr"
 
-# Nginx include snippet
 curl -fsS -H "Authorization: Bearer $HALDIR_BLOCKLIST_FEED_TOKEN" \
-  "http://10.0.0.10:9090/_haldir/admin/blocklist.txt?format=nginx" > /etc/nginx/haldir-deny.conf
+  "http://10.0.0.10:9090/_haldir/admin/stix-bundle.json"
 ```
   </TabItem>
-  <TabItem label="Alerts & SIEM">
-Sends alerts to Slack, Discord, or as OCSF v1.1 Detection Findings (`class_uid: 2004`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`). Use `alert_webhook_url_env` and `alert_auth_header_env` (Splunk HEC, Datadog, Elastic) to keep secrets out of TOML; `alert_webhook_url` takes the address directly. `alert_format` must be `"slack"`, `"discord"` or `"ocsf"` as soon as an alert address is set.
+  <TabItem label="Alerts, OCSF 1.1 & SigmaHQ">
+Sends alerts to Slack, Discord, or as rich **OCSF v1.1.0 Detection Findings** (`class_uid: 2004`, enriched with MITRE ATT&CK/ATLAS `attacks[]`, `observables[]`, `finding_info.analytic`, and `unmapped.d3fend`), plus dual-signed SIEM webhooks (`X-Haldir-Signature-256`, `Idempotency-Key`, and NIST FIPS 204 `X-Haldir-Signature-ML-DSA-65`). The repository also ships **7 official SigmaHQ detection rules** under `deploy/sigma/` (`haldir_canary_trip.yml`, `haldir_ai_agent_tarpit.yml`, `haldir_zero_rule_waf.yml`, `haldir_cross_ip_credential_replay.yml`, `haldir_tetragon_kernel_rce.yml`, `haldir_beacon_dom_canary.yml`, `haldir_ai_guard_prompt_injection.yml`) ready for `sigma-cli` conversion to Splunk, Elastic, Sentinel, QRadar or Wazuh. Use `alert_webhook_url_env` and `alert_auth_header_env` to keep secrets out of TOML; `alert_webhook_url` takes the address directly. `alert_format` must be `"slack"`, `"discord"` or `"ocsf"` as soon as an alert address is set.
 
 With `webhook_send_unbans = true` (since v0.3.25, default `false`) an unban is delivered to `webhook_url` too, signed the same way, as `{"event":"unban","target":"<cidr>","ip":"<host>","reason":"operator_unban"}`.
 

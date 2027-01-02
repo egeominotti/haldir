@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level, 16-shard scale-pack & @haldir/edge WASM profiling (callgrind, heaptrack, vPMU), 19-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 23 Kani proofs, 19 fuzz targets, Landlock/SBOM hardening, and tool comparison.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level, 16-shard scale-pack & @haldir/edge WASM profiling (callgrind, heaptrack, vPMU), 19-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 24 Kani proofs, 22 fuzz targets, Landlock/SBOM hardening, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -20,7 +20,7 @@ Every number here is a measurement from a recorded run, with the setup stated ne
 - **Speed:** ~67k checks/s over TCP and ~79k checks/s over a Unix socket on 2 cores, with the WAF, exploit traps and Landlock on. Median latency is under 1 ms.
 - **Footprint:** a ~14.7 MiB binary that uses ~10–18 MiB of memory in production.
 - **Cost asymmetry:** trapped attackers cause 0 requests to your app and 0 LLM calls on the defender side.
-- **Verification:** 23 Kani proofs, TLA+ models checked against real Rust traces, and 19 fuzz targets.
+- **Verification:** 24 Kani proofs, TLA+ models checked against real Rust traces, and 22 fuzz targets.
 
 ### Terms used on this page
 
@@ -235,7 +235,7 @@ Measured in real time in an ephemeral Proxmox KVM VM (1,208 sessions, 42,966 req
 Haldir's safety rules (the allowlist always wins, the Sentinel never blocks directly, nothing outlives its ban, and so on) are checked by machine, not only by tests.
 
 - **TLA+** describes the system as a model and checks every reachable state with `everystate`, a Rust model checker that needs no JVM. A refinement check compares real Rust execution traces against the model.
-- **Kani** (23 proofs) proves properties of the Rust code itself for all inputs within its bounds.
+- **Kani** (24 proofs) proves properties of the Rust code itself for all inputs within its bounds.
 - **`loom`** checks concurrent code, and **DST** (deterministic simulation testing) replays faults from fixed seeds.
 - Userspace code forbids `unsafe_code`, apart from `aya::Pod` marker impls for the eBPF map types, and denies panics.
 
@@ -269,7 +269,7 @@ haldir eval --seed 1
 ### Kani proofs
 
 <details>
-<summary>All 23 Kani proof harnesses</summary>
+<summary>All 24 Kani proof harnesses</summary>
 
 | Crate / module | `#[kani::proof]` harness | Proven property |
 | --- | --- | --- |
@@ -281,6 +281,7 @@ haldir eval --seed 1
 | `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
 | `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
 | `haldir-core::edl` | `prove_edl_never_emits_allowlisted_or_tarpit_by_default` | Proves EDL feed (`/_haldir/admin/blocklist.txt`) never emits allowlisted hosts, IPv4-mapped IPv6 aliases, supernets containing allowlisted hosts, NAT session bans, or default-mode tarpits |
+| `haldir-core::threat_intel` | `prove_threat_intel_never_admits_allowlisted_or_loopback` | Proves inbound Threat-Intel EDL feeds (`[[enforce.threat_intel_feeds]]`) never admit allowlisted IPv4/mapped-IPv6 hosts, covering `/24` supernets, or loopback/non-routable safety prefixes |
 | `haldir-core::ja4` | `verify_ja4_client_hello_parser_never_panics_and_validates` | Panic-free pure Sans-IO TLS ClientHello FoxIO JA4 parsing, GREASE filtering, and exact 36-byte ASCII format bounds |
 | `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
@@ -298,7 +299,7 @@ haldir eval --seed 1
 
 ### Fuzzing and supply-chain hardening
 
-- **19 coverage-guided `cargo-fuzz` targets:** `fuzz_beacon`, `fuzz_behavior_kv`, `fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_elastic`, `fuzz_decoy_mysql`, `fuzz_decoy_postgres`, `fuzz_decoy_redis`, `fuzz_exploit_traps`, `fuzz_hmdl_parser`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`, `fuzz_watch_log`.
+- **22 coverage-guided `cargo-fuzz` targets:** `fuzz_ai_guard`, `fuzz_beacon`, `fuzz_behavior_kv`, `fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_elastic`, `fuzz_decoy_mysql`, `fuzz_decoy_postgres`, `fuzz_decoy_redis`, `fuzz_exploit_traps`, `fuzz_hmdl_parser`, `fuzz_mcp_defender`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`, `fuzz_tetragon_json`, `fuzz_threat_intel_feed`, `fuzz_vfs_shell`, `fuzz_waf`, `fuzz_watch_log`.
 - **Dependency policy:** `deny.toml` (`cargo-deny` + `cargo-audit`) bans `ring` and mock crates.
 - **Sandboxing:** Linux Landlock `ABI::V5` confines Haldir before its async runtime starts (pre-Tokio), and `haldir sandbox -- <CMD>` does the same for your backend.
 - **Binaries:** Full RELRO/PIE and Static PIE, verified with `readelf`, and signed CycloneDX 1.5 SBOMs (`haldir-sbom.cdx.json`).

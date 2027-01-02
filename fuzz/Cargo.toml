@@ -149,3 +149,24 @@ path = "fuzz_targets/fuzz_watch_log.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_mcp_defender"
+path = "fuzz_targets/fuzz_mcp_defender.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_threat_intel_feed"
+path = "fuzz_targets/fuzz_threat_intel_feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ai_guard"
+path = "fuzz_targets/fuzz_ai_guard.rs"
+test = false
+doc = false
+bench = false

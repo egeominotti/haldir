@@ -1,0 +1,25 @@
+title: Haldir Inbound AI/LLM Prompt Injection or MCP Tool-Poisoning Blocked
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000007
+status: stable
+description: Detects structural prompt injection, Unicode tag/BiDi instruction smuggling, or MCP JSON-RPC tool-poisoning payloads targeting protected LLM/MCP endpoints.
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        reason|contains:
+            - 'prompt_injection'
+            - 'unicode_instruction_smuggling'
+            - 'mcp_tool_poisoning'
+    condition: selection
+falsepositives:
+    - Security research prompts explicitly testing jailbreak strings against an unprotected dev route
+level: high
+tags:
+    - atlas.aml_t0051
+    - atlas.aml_t0054
+    - d3fend.d3_itf

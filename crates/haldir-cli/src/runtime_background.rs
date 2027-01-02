@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use haldir_core::HaldirConfig;
-use haldir_enforce::BanTable;
+use haldir_enforce::{BanTable, ThreatIntelSyncWorker};
 use haldir_storage::SqliteStore;
 use haldir_tetragon::{
     CorePipelineSink, GrpcStreamIngestor, JsonStreamIngestor, TetragonFilterConfig,
@@ -22,6 +22,24 @@ use crate::secrets::sqlite_data_dir;
 
 /// How often repeated kernel trips are checked for a summary that is due.
 const TRIP_SUMMARY_TICK: Duration = Duration::from_secs(5);
+
+pub(crate) fn spawn_threat_intel_sync(
+    cfg: &HaldirConfig,
+    ban_table: &Arc<BanTable>,
+    shutdown_rx: &watch::Receiver<bool>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) {
+    if cfg.enforce.threat_intel_feeds.is_empty() {
+        return;
+    }
+    match ThreatIntelSyncWorker::new(cfg.enforce.threat_intel_feeds.clone(), Arc::clone(ban_table)) {
+        Ok(worker) => {
+            let rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move { worker.run_until_shutdown(rx).await }));
+        }
+        Err(err) => warn!(error = %err, "failed to initialize inbound threat-intel feed sync"),
+    }
+}
 
 pub(crate) fn spawn_retention_pruner(
     cfg: &HaldirConfig,

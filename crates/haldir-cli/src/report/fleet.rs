@@ -81,14 +81,27 @@ pub async fn run_fleet_report(opts: ReportOptions) -> Result<String, CliError> {
     };
     let label = format!("{} (+{peers_included} mesh peer(s){absent}{skipped})", db_path.display());
     let deduped_remote = dedup_remote_audits(remote_events);
-    let report =
-        build_forensic_report_with_extra_audits(&store, &label, &opts, now_ms, deduped_remote);
+    let report = build_forensic_report_with_extra_audits(
+        &store,
+        &label,
+        &opts,
+        now_ms,
+        deduped_remote.clone(),
+    );
     let _ = store.close();
     let report = report?;
 
     let rendered = match opts.format {
         ReportFormatArg::Markdown => render_markdown(&report),
         ReportFormatArg::Json => render_json(&report)?,
+        ReportFormatArg::Stix2 => {
+            let store = SqliteStore::open(&db_path)?;
+            let active_cmds = store.list_active_enforcements(now_ms, 100_000)?;
+            let mut audits = store.list_audit_events(opts.limit)?;
+            let _ = store.close();
+            audits.extend(deduped_remote);
+            super::stix::render_stix2_from_records(&label, now_ms, &active_cmds, &cfg.allowlist_cidrs, &audits)
+        }
     };
     if let Some(out_path) = opts.output.as_deref() {
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {

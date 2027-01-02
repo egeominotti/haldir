@@ -1,0 +1,28 @@
+title: Haldir Zero-Rule WAF or Structural Exploit Trap Triggered
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000003
+status: stable
+description: Detects syntactic SQLi, XSS, Shell, XXE, SSTI, NoSQLi, OAST callback, Log4Shell, Shellshock, or webshell probes caught by Haldir's zero-rule engine.
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        reason|startswith:
+            - 'zero_rule_waf:'
+            - 'exploit_trap:'
+            - 'response_dlp:'
+    condition: selection
+falsepositives:
+    - Security scanners authorized against staging hosts (exclude via allowlist_cidrs)
+level: high
+tags:
+    - attack.initial_access
+    - attack.persistence
+    - attack.t1190
+    - attack.t1505.003
+    - attack.t1059
+    - d3fend.d3_itf

@@ -331,5 +331,22 @@
       "bash scripts/e2e-proxmox.sh --local-source --label v0325-e2e"
     ],
     "passes": true
+  },
+  {
+    "id": "blue-team-supremacy-waves-1-3-030",
+    "category": "blue-team-interoperability-ai-firewall",
+    "description": "Blue-Team Supremacy Waves 1-3: pure Sans-IO MITRE ATT&CK/ATLAS/D3FEND classifier + rich OCSF 1.1.0 (attacks/observables/finding_info.analytic/d3fend) + report coverage matrix; native Blue-Team MCP stdio server (haldir mcp, read-only default + policy-gated --allow-actions live daemon unban + fuzz_mcp_defender); allowlist-filtered STIX 2.1 endpoint (GET/HEAD /_haldir/admin/stix-bundle.json w/ ETag/304) + haldir report --format stix2 + 7 official SigmaHQ YAML rules (deploy/sigma/); Zero-FP SigmaHQ web/proxy/Linux parity (Teddy-SIMD OAST callback trap, F5 BIG-IP /mgmt/tm/util/bash, SuspiciousUserAgent, Tetragon sys_openat write-only persistence guard); inbound Threat-Intel EDL feed sync ([[enforce.threat_intel_feeds]] + isolated BanTable feed_rules + 24th Kani proof + fuzz_threat_intel_feed); BLAKE3 hash-chained ledger + ML-DSA-65 signed forensic bundle (haldir report --bundle + haldir verify-bundle --pubkey); and opt-in AI/LLM Prompt Injection, JSON-escaped & raw UTF-8 Unicode Tag/BiDi Smuggling & MCP Tool-Poisoning Guard ([waf.ai_guard]) across native Linux, @haldir/edge WASM, and fuzz_ai_guard (22 total fuzz targets).",
+    "verification": [
+      "./scripts/check-agent-invariants.sh",
+      "cargo clippy --workspace --all-targets --locked -- -D warnings",
+      "cargo check --manifest-path fuzz/Cargo.toml --bins",
+      "./scripts/verify-tla.sh",
+      "./scripts/test-ops.sh",
+      "./scripts/test-install.sh",
+      "cargo test -p haldir-core -p haldir-enforce -p haldir-http -p haldir-cli -p haldir-edge-core --locked",
+      "(cd packages/haldir-edge && bun test)",
+      "bash scripts/e2e-proxmox.sh --local-source --label waves123-e2e"
+    ],
+    "passes": true
   }
 ]

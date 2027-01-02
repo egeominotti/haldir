@@ -30,7 +30,7 @@ pub(crate) async fn handle_blocklist_feed(
     peer_ext: Option<Extension<PeerInfo>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = verify_feed_auth(&state, peer_ext.as_ref(), &headers) {
+    if let Err(resp) = verify_feed_auth_for(&state, peer_ext.as_ref(), &headers, FEED_PATH) {
         record_feed_metric("auth_denied", "none", "none");
         return resp;
     }
@@ -88,10 +88,11 @@ fn record_feed_metric(status: &'static str, format: &'static str, family: &'stat
 ///   `http.blocklist_feed_token_env` (fails closed with `401` on mismatch even from loopback).
 /// - If `Authorization` is absent, falls back to standard `verify_admin_read_auth` (loopback or
 ///   timestamp-bound `v2` HMAC using `ingest_secret`).
-fn verify_feed_auth(
+pub(crate) fn verify_feed_auth_for(
     state: &HttpState,
     peer_ext: Option<&Extension<PeerInfo>>,
     headers: &HeaderMap,
+    path: &str,
 ) -> Result<(), Response> {
     let snap = state.snapshot();
     let peer_ip = peer_ext.map(|ext| canonical_ip(ext.0.tcp_peer));
@@ -122,7 +123,7 @@ fn verify_feed_auth(
         return Ok(());
     }
 
-    verify_admin_read_auth(state, peer_ext, headers, FEED_PATH)
+    verify_admin_read_auth(state, peer_ext, headers, path)
 }
 
 fn verify_bearer_or_basic(raw: &str, expected: &[u8]) -> bool {
@@ -216,7 +217,7 @@ fn parse_edl_query(raw: Option<&str>) -> Result<EdlQuery, &'static str> {
     Ok(out)
 }
 
-fn format_etag(bytes: [u8; 8]) -> String {
+pub(crate) fn format_etag(bytes: [u8; 8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(26);
     out.push_str("\"haldir-");
@@ -227,7 +228,7 @@ fn format_etag(bytes: [u8; 8]) -> String {
     out
 }
 
-fn matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+pub(crate) fn matches_if_none_match(headers: &HeaderMap, etag: &str) -> bool {
     headers.get_all(IF_NONE_MATCH).iter().any(|hv| {
         hv.to_str().ok().is_some_and(|raw| {
             raw.split(',').any(|tag| {

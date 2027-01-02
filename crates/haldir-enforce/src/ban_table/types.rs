@@ -88,6 +88,7 @@ pub(super) struct GlobalSnapshot {
     pub(super) allowlist: Arc<[IpNet]>,
     pub(super) revoked_credentials: Arc<HashMap<[u8; 32], u64>>,
     pub(super) cidr_rules: Arc<HashMap<IpNet, RuleEntry>>,
+    pub(super) feed_rules: Arc<HashMap<IpNet, RuleEntry>>,
     pub(super) workload_rules: Arc<HashMap<WorkloadKey, RuleEntry>>,
     pub(super) unbanned_cidrs: Arc<HashMap<IpNet, u64>>,
 }

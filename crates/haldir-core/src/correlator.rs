@@ -8,6 +8,7 @@ use crate::canary::CanaryId;
 pub use crate::correlator_classify::classify_audit_event;
 use crate::correlator_classify::is_detection;
 use crate::enforcement::AuditRecord;
+use crate::mitre::{MitreRef, classify_audit_mitre};
 
 const CAMPAIGN_ID_DOMAIN: &[u8] = b"haldir-campaign-id-v1\0";
 
@@ -74,6 +75,8 @@ pub struct CoordinatedCampaign {
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mitre_techniques: Vec<MitreRef>,
 }
 
 /// Correlates audit events into deterministic [`CoordinatedCampaign`] clusters linked by
@@ -152,8 +155,8 @@ fn build_campaign(
     classified: &[(KillChainLayer, KillChainStage)],
     indices: &[usize],
 ) -> Option<CoordinatedCampaign> {
-    let (mut ip_set, mut layer_set, mut stage_set, mut canary_set) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut ip_set, mut layer_set, mut stage_set, mut canary_set, mut mitre_set) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut first_seen_ms, mut last_seen_ms) = (u64::MAX, 0u64);
 
     for &idx in indices {
@@ -167,6 +170,7 @@ fn build_campaign(
         }
         layer_set.insert(layer);
         stage_set.insert(stage);
+        mitre_set.extend(classify_audit_mitre(ev));
         first_seen_ms = first_seen_ms.min(ev.timestamp_ms);
         last_seen_ms = last_seen_ms.max(ev.timestamp_ms);
     }
@@ -193,6 +197,7 @@ fn build_campaign(
         first_seen_ms: if first_seen_ms == u64::MAX { 0 } else { first_seen_ms },
         last_seen_ms,
         summary,
+        mitre_techniques: mitre_set.into_iter().collect(),
     })
 }
 

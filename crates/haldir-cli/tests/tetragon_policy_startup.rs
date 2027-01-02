@@ -151,6 +151,26 @@ fn enforce(binaries: &[&str]) -> String {
 }
 
 #[test]
+fn linux_persistence_writes_are_blocked_in_enforce_and_spared_on_readonly_open() {
+    let yaml = enforce(&[FPM]);
+    assert_layout(&yaml, "persistence-write");
+    assert!(yaml.contains("- call: \"sys_openat\""));
+    for path in [
+        "/etc/ld.so.preload",
+        "/etc/sudoers",
+        "/etc/sudoers.d/",
+        "/etc/cron.d/",
+        "/etc/crontab",
+        "/var/spool/cron/",
+        "/etc/systemd/system/",
+        "/root/.ssh/authorized_keys",
+    ] {
+        assert!(yaml.contains(path), "missing persistence write target {path}");
+    }
+    assert!(yaml.contains("operator: \"Mask\"") && yaml.contains("- \"67\""));
+}
+
+#[test]
 fn php_fpm_master_survives_start_and_slowlog_even_with_reduced_capabilities() {
     let yaml = enforce(&[FPM]);
     for caps in [ROOT, REDUCED_ROOT] {

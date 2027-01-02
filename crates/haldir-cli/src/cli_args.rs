@@ -147,6 +147,7 @@ pub enum CanaryKindArg {
 pub enum ReportFormatArg {
     Markdown,
     Json,
+    Stix2,
 }
 
 /// Deployment mode selector for `haldir sim`.
@@ -192,6 +193,19 @@ pub enum TetragonAction {
 }
 
 pub use crate::peer_cli_args::PeerAction;
+
+/// Arguments for `haldir verify-bundle <DIR>`.
+#[derive(Debug, Args)]
+pub struct VerifyBundleArgs {
+    /// Forensic evidence bundle directory created by `haldir report --bundle <DIR>`.
+    pub dir: PathBuf,
+    /// Optional out-of-band pinned ML-DSA-65 public key file (overrides `<DIR>/manifest.pub`).
+    #[arg(long)]
+    pub pubkey: Option<PathBuf>,
+    /// Emit machine-readable JSON verification output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
 
 /// Arguments for `haldir sandbox -- <COMMAND> [ARGS...]`.
 #[derive(Debug, Args)]

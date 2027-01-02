@@ -1,8 +1,8 @@
 use std::net::IpAddr;
 
 use haldir_core::{
-    BeaconActionMode, DEFAULT_BEACON_PATH_PREFIX, MazeTemplate, TarpitSinkMode, WafConfig, WafMode,
-    canonical_ip, canonical_net,
+    AiGuardConfig, BeaconActionMode, DEFAULT_BEACON_PATH_PREFIX, MazeTemplate, TarpitSinkMode,
+    WafConfig, WafMode, canonical_ip, canonical_net,
 };
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -51,6 +51,8 @@ pub struct EdgeConfig {
     pub beacon_enabled: bool,
     pub beacon_path_prefix: String,
     pub beacon_action: BeaconActionMode,
+    pub ai_guard_enabled: bool,
+    pub ai_guard_paths: Vec<String>,
 }
 
 impl Default for EdgeConfig {
@@ -82,6 +84,8 @@ impl Default for EdgeConfig {
             beacon_enabled: false,
             beacon_path_prefix: DEFAULT_BEACON_PATH_PREFIX.to_owned(),
             beacon_action: BeaconActionMode::TarpitOnCanary,
+            ai_guard_enabled: false,
+            ai_guard_paths: Vec::new(),
         }
     }
 }
@@ -128,6 +132,16 @@ impl ValidatedEdgeConfig {
                 .map_err(|e| EdgeError::InvalidConfig(format!("invalid CIDR '{cidr_str}': {e}")))?;
             allowlist.push(canonical_net(parsed));
         }
+        let ai_guard = if raw.ai_guard_paths.is_empty() {
+            AiGuardConfig { enabled: raw.ai_guard_enabled, ..AiGuardConfig::default() }
+        } else {
+            AiGuardConfig {
+                enabled: raw.ai_guard_enabled,
+                paths: raw.ai_guard_paths.clone(),
+                ..AiGuardConfig::default()
+            }
+        };
+        ai_guard.validate().map_err(|e| EdgeError::InvalidConfig(e.to_string()))?;
         let waf = WafConfig {
             enabled: raw.waf_enabled,
             mode: raw.waf_mode,
@@ -138,6 +152,7 @@ impl ValidatedEdgeConfig {
             exclude_paths: raw.waf_exclude_paths.clone(),
             response_dlp_enabled: raw.dlp_enabled,
             response_dlp_mode: if raw.dlp_block { WafMode::Block } else { WafMode::Detect },
+            ai_guard,
             ..WafConfig::default()
         };
         Ok(Self { raw, node_secret, canary_secret, allowlist, waf })

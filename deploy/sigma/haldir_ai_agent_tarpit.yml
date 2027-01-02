@@ -1,0 +1,28 @@
+title: Haldir Autonomous AI Hacking Agent Trapped in Cognitive Maze
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000002
+status: stable
+description: Detects an autonomous AI pentesting agent routed into Haldir's zero-LLM cognitive tarpit or Goal-Sink puzzle after obeying hidden instructions or MCP bait.
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        actor_class: 'ai_agent'
+        containment:
+            - 'tarpitted'
+            - 'decoy_stateful'
+            - 'blocked'
+    condition: selection
+falsepositives:
+    - None expected under default hidden-bait rules
+level: high
+tags:
+    - attack.reconnaissance
+    - attack.t1595.002
+    - atlas.aml_t0040
+    - atlas.aml_t0051
+    - d3fend.d3_dtp

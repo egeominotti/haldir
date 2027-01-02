@@ -73,6 +73,7 @@ impl BanTable {
             allowlist: Arc::from(normalized),
             revoked_credentials: Arc::new(HashMap::new()),
             cidr_rules: Arc::new(HashMap::new()),
+            feed_rules: Arc::new(HashMap::new()),
             workload_rules: Arc::new(HashMap::new()),
             unbanned_cidrs: Arc::new(HashMap::new()),
         };
@@ -152,6 +153,11 @@ impl BanTable {
         {
             return v;
         }
+        if !global.feed_rules.is_empty()
+            && let Some(v) = active_cidr_verdict(&global.feed_rules, canon, now_ms)
+        {
+            return v;
+        }
         BanVerdict::Allow
     }
 
@@ -178,6 +184,7 @@ impl BanTable {
                 let shard = self.shard_for(canon).state.load();
                 active_verdict(shard.ip_rules.get(&canon), now_ms)
                     .or_else(|| active_cidr_verdict(&global.cidr_rules, canon, now_ms))
+                    .or_else(|| active_cidr_verdict(&global.feed_rules, canon, now_ms))
                     .unwrap_or(BanVerdict::Allow)
             }
             ActorKey::Session { ip, fingerprint } => {
@@ -186,6 +193,7 @@ impl BanTable {
                 active_verdict(shard.session_rules.get(&(canon, *fingerprint)), now_ms)
                     .or_else(|| active_verdict(shard.ip_rules.get(&canon), now_ms))
                     .or_else(|| active_cidr_verdict(&global.cidr_rules, canon, now_ms))
+                    .or_else(|| active_cidr_verdict(&global.feed_rules, canon, now_ms))
                     .unwrap_or(BanVerdict::Allow)
             }
             ActorKey::Workload { cluster, namespace, pod, pod_ip } => {

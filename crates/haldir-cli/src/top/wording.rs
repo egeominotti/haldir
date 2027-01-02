@@ -214,6 +214,7 @@ pub(crate) fn exploit_name(tag: &str) -> &str {
         "path_traversal_lfi" => "path traversal",
         "ssti_template" => "template injection",
         "xxe_entity" => "XML entity injection",
+        "oast_callback_probe" => "out-of-band callback (OAST)",
         other => other,
     }
 }
@@ -242,6 +243,10 @@ fn attack(kind: &str, on: &str) -> Said {
         "login_brute_force" => {
             said("too many logins", format!("tried to log in too many times{on}"), Proof::Volume)
         }
+        "suspicious_user_agent" => tried("an offensive scanner or C2 User-Agent"),
+        "prompt_injection" => tried("LLM prompt injection"),
+        "unicode_instruction_smuggling" => tried("hidden Unicode instruction smuggling"),
+        "mcp_tool_poisoning" => tried("MCP tool poisoning"),
         other => tried(other),
     }
 }

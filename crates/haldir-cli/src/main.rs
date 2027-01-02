@@ -156,11 +156,15 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 config_path: config, metrics_url, sqlite_path, interval_ms, once, demo, demo_steps,
             }))
         }
-        Commands::Report { config, sqlite_path, actor, format, since_hours, limit, output, fleet } => {
+        Commands::Report { config, sqlite_path, actor, format, since_hours, limit, output, fleet, bundle } => {
             let output_path = output.clone();
             let opts = ReportOptions {
                 config_path: config, sqlite_path, actor_filter: actor, format, since_hours, limit, output,
             };
+            if let Some(bundle_dir) = bundle {
+                let summary = haldir_cli::report::bundle::export_signed_bundle(&opts, &bundle_dir)?;
+                return print_json(&summary);
+            }
             let rendered = if fleet {
                 run_with_runtime(run_fleet_report(opts))?
             } else {
@@ -227,6 +231,21 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                     summary.bans_enqueued,
                     summary.shadow_audits,
                     summary.allowlisted_skipped,
+                ))
+            }
+        }
+        Commands::Mcp(args) => haldir_cli::run_mcp_cli(args),
+        Commands::VerifyBundle(args) => {
+            let summary = haldir_cli::report::bundle::verify_signed_bundle_with_pubkey(
+                &args.dir,
+                args.pubkey.as_deref(),
+            )?;
+            if args.json {
+                print_json(&summary)
+            } else {
+                print_text(&format!(
+                    "VERIFIED ({}, events={}, tip={})\n",
+                    summary.pq_algorithm, summary.event_count, summary.chain_tip_hex
                 ))
             }
         }

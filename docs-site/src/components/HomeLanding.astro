@@ -328,7 +328,7 @@ export default withCloudflareWorker(edge, { fetch: (req) => fetch(req) });`,
             target="_blank"
             rel="noopener noreferrer"
           >
-            <span class="hm-pill-badge">v0.3.30</span>
+            <span class="hm-pill-badge">v0.3.31</span>
             <span>Free &amp; open source &middot; Apache-2.0 &rarr;</span>
           </a>
 
@@ -534,7 +534,7 @@ export default withCloudflareWorker(edge, { fetch: (req) => fetch(req) });`,
             <CardGlyph kind="proxy" />
             <h3>No rules to maintain</h3>
           </div>
-          <p>The 16-shard zero-rule WAF understands SQLi, XSS, shell, XXE, SSTI and NoSQLi, blocks response data leaks (DLP), pairs with the zero-PII <code>@haldir/beacon</code> browser sensor, and logs compressed Action|Reaction <code>behavior.kv.gz</code> datasets for Sentinel.</p>
+          <p>The 16-shard zero-rule WAF understands SQLi, XSS, shell, XXE, SSTI and NoSQLi, adds opt-in <code>[waf.ai_guard]</code> against LLM prompt injection, Unicode smuggling and MCP tool poisoning, blocks response data leaks (DLP), pairs with <code>@haldir/beacon</code>, and logs Action|Reaction <code>behavior.kv.gz</code> datasets.</p>
         </article>
 
         <article class="hm-card">
@@ -542,7 +542,7 @@ export default withCloudflareWorker(edge, { fetch: (req) => fetch(req) });`,
             <CardGlyph kind="defaults" />
             <h3>Small, fast, formally verified</h3>
           </div>
-          <p>One ~14.7 MiB static binary (23 Kani proofs, 6 TLA+ models, 19 fuzz targets) using ~10&ndash;26 MiB RAM, up to ~79k checks/s and 290k bans/s. Sync bans over a post-quantum mTLS mesh or an authenticated EDL feed. Free and open source under Apache-2.0.</p>
+          <p>One ~14.7 MiB static binary (24 Kani proofs, 6 TLA+ models, 22 fuzz targets) using ~10&ndash;26 MiB RAM, up to ~79k checks/s and 290k bans/s. Native Blue-Team <code>haldir mcp</code>, MITRE ATT&amp;CK/ATLAS/D3FEND, OCSF 1.1.0, STIX 2.1, 7 SigmaHQ rules, and <code>ML-DSA-65</code> forensic bundles.</p>
         </article>
       </div>
     </div>
@@ -619,32 +619,50 @@ export default withCloudflareWorker(edge, { fetch: (req) => fetch(req) });`,
     </div>
   </section>
 
-  <!-- NEW IN v0.3.30: EDGE, BEACON, ACME PROXY & WATCH -->
+  <!-- NEW IN v0.3.30–v0.3.31: EDGE, BEACON, ACME PROXY, WATCH & BLUE-TEAM SOC -->
   <section id="deploy-modes" class="hm-section" aria-labelledby="heading-deploy-modes">
     <div class="hm-container">
       <div class="hm-section-head">
         <div>
-          <h2 id="heading-deploy-modes">Run on Linux, at the Edge, or with zero proxy edits.</h2>
-          <p>Every new <code>v0.3.30</code> capability is strictly opt-in and compiles from the same verified <code>haldir-core</code> engine.</p>
+          <h2 id="heading-deploy-modes">Run on Linux, at the Edge, or plugged into your SOC.</h2>
+          <p>Every capability in <code>v0.3.31</code> is strictly opt-in and compiles from the same formally verified <code>haldir-core</code> engine.</p>
         </div>
         <a class="hm-section-link" href={`${base}docs/edge-and-beacon/`}>Edge &amp; Beacon docs &rarr;</a>
       </div>
 
       <div class="hm-cards-3">
         <article class="hm-card">
-          <h3><code>@haldir/edge</code> (Serverless WASM)</h3>
-          <p>Compiles <code>haldir-core</code> to a ~809 KiB WebAssembly module (zero <code>unsafe</code>, 67k req/s &middot; p50 0.009 ms on Bun) for Cloudflare Workers, Vercel Edge, Next.js, Bun, Deno and Node.js. Syncs live daemon bans via <code>EdlSyncBanStore</code>.</p>
-          <a class="hm-card-link" href={`${base}docs/edge-and-beacon/#haldir-edge`}>Explore @haldir/edge &rarr;</a>
-        </article>
-        <article class="hm-card">
-          <h3><code>@haldir/beacon</code> (3.48 KB Sensor)</h3>
-          <p>Zero-cookie, zero-PII passive browser script detecting Playwright, Puppeteer, CDP automation, UA mismatches and invisible DOM honeypots. Defaults to telemetry-only on heuristics and tarpit on DOM canary trips across server and Edge.</p>
-          <a class="hm-card-link" href={`${base}docs/edge-and-beacon/#haldir-beacon`}>Explore @haldir/beacon &rarr;</a>
+          <h3><code>@haldir/edge</code> &amp; <code>@haldir/beacon</code></h3>
+          <p>Compile <code>haldir-core</code> to a ~815 KiB WebAssembly module (67k req/s on Bun) for Cloudflare Workers, Vercel Edge, Next.js and Bun, paired with the 3.48 KB zero-PII passive browser sensor for Playwright/CDP and DOM honeypots.</p>
+          <a class="hm-card-link" href={`${base}docs/edge-and-beacon/`}>Explore Edge &amp; Beacon &rarr;</a>
         </article>
         <article class="hm-card">
           <h3>ACME Reverse Proxy &amp; <code>haldir watch</code></h3>
           <p>Serve multi-host SNI routing (<code>[[http.proxy.routes]]</code>), health-checked pools, gzip and pure-Safe RFC 8555 ACME v2 TLS 1.3 natively &mdash; or tail Caddy JSON and Nginx/Apache Combined access logs via <code>haldir watch</code> without editing proxy configs.</p>
           <a class="hm-card-link" href={`${base}docs/proxies/#multi-host-acme`}>Explore Proxy &amp; Watch &rarr;</a>
+        </article>
+        <article class="hm-card">
+          <h3><code>[waf.ai_guard]</code> (AI &amp; MCP Firewall)</h3>
+          <p>Opt-in zero-LLM firewall protecting <code>/v1/chat/completions</code>, <code>/v1/messages</code> and <code>/mcp</code> on Linux &amp; Edge WASM against prompt injection, raw &amp; JSON-escaped Unicode Tag/BiDi smuggling, and MCP tool poisoning.</p>
+          <a class="hm-card-link" href={`${base}docs/zero-rule-waf/#ai-guard`}>Explore AI Guard &rarr;</a>
+        </article>
+      </div>
+
+      <div class="hm-cards-3" style="margin-top: 1.25rem;">
+        <article class="hm-card">
+          <h3><code>haldir mcp</code> (Blue-Team MCP Server)</h3>
+          <p>Connect Claude, Cursor, AiSOC or Vigil straight to Haldir over JSON-RPC 2.0 stdio: 9 read-only triage tools by default, plus policy-gated <code>--allow-actions</code> with allowlist &amp; TTL guards and live daemon unban.</p>
+          <a class="hm-card-link" href={`${base}docs/cli/#mcp`}>Explore haldir mcp &rarr;</a>
+        </article>
+        <article class="hm-card">
+          <h3>MITRE, OCSF 1.1.0, STIX 2.1 &amp; SigmaHQ</h3>
+          <p>Automatic MITRE ATT&amp;CK / ATLAS / D3FEND mapping in <code>haldir report</code> and OCSF 1.1.0 webhooks, authenticated <code>/_haldir/admin/stix-bundle.json</code> (<code>ETag</code>/<code>304</code>), inbound FireHOL/Spamhaus EDL sync, and 7 SigmaHQ rules.</p>
+          <a class="hm-card-link" href={`${base}docs/waf-sinks/#outbox-sinks`}>Explore CTI &amp; Sinks &rarr;</a>
+        </article>
+        <article class="hm-card">
+          <h3><code>ML-DSA-65</code> Forensic Bundles</h3>
+          <p>Export tamper-evident BLAKE3 hash-chained audit ledgers sealed with NIST FIPS 204 <code>ML-DSA-65</code> signatures (<code>haldir report --bundle</code>) and verify offline with out-of-band key pinning (<code>haldir verify-bundle --pubkey</code>).</p>
+          <a class="hm-card-link" href={`${base}docs/cli/#report`}>Explore Forensic Bundles &rarr;</a>
         </article>
       </div>
     </div>
@@ -761,7 +779,7 @@ export default withCloudflareWorker(edge, { fetch: (req) => fetch(req) });`,
       </div>
 
       <div class="hm-footer-bottom">
-        <span>[&gt;] HALDIR v0.3.30 &middot; APACHE-2.0</span>
+        <span>[&gt;] HALDIR v0.3.31 &middot; APACHE-2.0</span>
         <span>SELF-HOSTED TRAP FOR AI HACKING AGENTS</span>
       </div>
     </div>

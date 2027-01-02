@@ -568,6 +568,7 @@ fn test_empty_db_config_discovery_exploit_shadow_workload_and_cli_parse() {
             limit,
             output,
             fleet,
+            bundle: _,
         } => {
             assert!(config.is_none());
             assert!(sqlite_path.is_none());

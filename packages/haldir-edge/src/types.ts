@@ -31,6 +31,8 @@ export interface HaldirEdgeConfig {
   beaconEnabled?: boolean;
   beaconPathPrefix?: string;
   beaconAction?: BeaconActionMode;
+  aiGuardEnabled?: boolean;
+  aiGuardPaths?: string[];
 }
 
 export interface EdgeBanAction {

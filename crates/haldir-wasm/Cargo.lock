@@ -141,7 +141,7 @@ checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "haldir-core"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-edge-core"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "blake3",
  "haldir-core",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-sentinel-proto"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "blake3",
  "subtle",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "haldir-wasm"
-version = "0.3.30"
+version = "0.3.31"
 dependencies = [
  "haldir-edge-core",
  "wasm-bindgen",

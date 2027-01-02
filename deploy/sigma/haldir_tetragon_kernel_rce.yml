@@ -1,0 +1,30 @@
+title: Haldir Cilium Tetragon Kernel Anti-RCE or Persistence Violation
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000005
+status: stable
+description: Detects a web or application runtime attempting shell execution, fileless memfd exec, ptrace, setuid(0), or writes to Linux persistence paths (/etc/ld.so.preload, /etc/sudoers, cron, systemd).
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        reason|contains:
+            - 'tetragon'
+            - 'kprobe'
+            - 'kernel'
+    condition: selection
+falsepositives:
+    - Unconfigured custom launch scripts running under a monitored runtime binary
+level: critical
+tags:
+    - attack.privilege_escalation
+    - attack.persistence
+    - attack.execution
+    - attack.t1068
+    - attack.t1055
+    - attack.t1574.006
+    - attack.t1548.003
+    - attack.t1053.003

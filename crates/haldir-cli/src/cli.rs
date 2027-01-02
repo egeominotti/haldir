@@ -6,8 +6,9 @@ use clap::{Parser, Subcommand};
 use crate::bait_emit::BaitFormat;
 pub use crate::cli_args::{
     BansAction, CanaryAction, CanaryKindArg, PeerAction, ReportFormatArg, SandboxArgs, SimModeArg,
-    TetragonAction,
+    TetragonAction, VerifyBundleArgs,
 };
+use crate::mcp_cmd::McpArgs;
 use crate::profiles::InitProfile;
 use crate::update_cmd::LibcArg;
 use crate::watch_cmd::WatchArgs;
@@ -132,6 +133,9 @@ pub enum Commands {
         /// Merge authenticated audit streams from all configured mesh peers for cross-server correlation.
         #[arg(long, default_value_t = false)]
         fleet: bool,
+        /// Export a tamper-evident, ML-DSA-65 signed forensic evidence bundle into this directory.
+        #[arg(long)]
+        bundle: Option<PathBuf>,
     },
     /// Inspect active bans, unban an IP, or manage dead-letter outbox rows.
     Bans {
@@ -287,4 +291,8 @@ pub enum Commands {
     Sandbox(SandboxArgs),
     /// Tail Caddy/Nginx/Apache access logs without editing reverse proxy configs and enforce bans.
     Watch(WatchArgs),
+    /// Run Haldir's Blue-Team Model Context Protocol (MCP) stdio server for AI SOC & analyst clients.
+    Mcp(McpArgs),
+    /// Offline-verify a tamper-evident ML-DSA-65 signed forensic evidence bundle.
+    VerifyBundle(VerifyBundleArgs),
 }

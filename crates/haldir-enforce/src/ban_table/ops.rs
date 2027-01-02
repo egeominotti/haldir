@@ -62,6 +62,7 @@ pub(super) fn prune_expired_global(global: &mut GlobalSnapshot, now_ms: u64) -> 
         changed = true;
     }
     changed |= prune_rule_map(&mut global.cidr_rules, now_ms);
+    changed |= prune_rule_map(&mut global.feed_rules, now_ms);
     changed |= prune_rule_map(&mut global.workload_rules, now_ms);
     changed
 }
@@ -92,6 +93,47 @@ pub struct ActiveBanInfo {
 }
 
 impl BanTable {
+    /// Returns a cheap clone of the current canonical allowlist without copying active bans.
+    pub fn allowlist_snapshot(&self) -> Vec<IpNet> {
+        self.global.load().allowlist.to_vec()
+    }
+
+    /// Atomically replaces the inbound threat-intel feed rules snapshot without touching or
+    /// tombstoning local canary/WAF/operator bans, filtering atomically against live `allowlist`.
+    pub fn replace_feed_rules(&self, entries: &[(IpNet, BanVerdict, u64)], now_ms: u64) -> usize {
+        let _guard = self.global_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.global.load();
+        let mut next = (**current).clone();
+        let mut map = HashMap::with_capacity(entries.len().min(self.max_entries));
+        for &(raw_net, verdict, ttl_secs) in entries {
+            if map.len() >= self.max_entries {
+                break;
+            }
+            let canon = canonicalize_net(raw_net).trunc();
+            let overlaps = current
+                .allowlist
+                .iter()
+                .any(|allowed| allowed.contains(&canon) || canon.contains(allowed));
+            if overlaps {
+                continue;
+            }
+            let exp = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+            let rule = RuleEntry { verdict, expires_at_ms: exp, created_at_ms: now_ms };
+            map.entry(canon)
+                .and_modify(|prev: &mut RuleEntry| {
+                    if rule.verdict == BanVerdict::Drop {
+                        prev.verdict = BanVerdict::Drop;
+                    }
+                    prev.expires_at_ms = prev.expires_at_ms.max(rule.expires_at_ms);
+                })
+                .or_insert(rule);
+        }
+        let applied = map.len();
+        next.feed_rules = Arc::new(map);
+        self.global.store(Arc::new(next));
+        applied
+    }
+
     /// Atomically removes any IP-level ban and all session-level bans associated with
     /// canonical `ip` in its owning shard and records a monotonic unban tombstone.
     pub(super) fn lift_ip_at(&self, ip: IpAddr, unbanned_at_ms: u64) -> usize {

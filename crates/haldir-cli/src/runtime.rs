@@ -30,7 +30,9 @@ use crate::error::CliError;
 use crate::metrics_persist::PersistentMetrics;
 use crate::rehydrate::{load_canaries, open_store, rehydrate_bans, save_canary};
 use crate::reload::{ReloadSummary, reload_config_impl, reload_from_path_impl};
-use crate::runtime_background::{spawn_retention_pruner, spawn_tetragon_ingestors};
+use crate::runtime_background::{
+    spawn_retention_pruner, spawn_tetragon_ingestors, spawn_threat_intel_sync,
+};
 use crate::runtime_shutdown::Vital;
 use crate::runtime_wiring::{build_enforcers, now_unix_ms};
 use crate::secrets::LoadedSecrets;
@@ -211,6 +213,7 @@ impl HaldirRuntime {
         let (rx, delivery) = (shutdown_rx.clone(), vital("delivery of bans"));
         tasks.push(tokio::spawn(async move { let _vital = delivery; worker.run_until_shutdown(rx).await; }));
         spawn_retention_pruner(&cfg, &store, &shutdown_rx, &mut tasks);
+        spawn_threat_intel_sync(&cfg, &ban_table, &shutdown_rx, &mut tasks);
         let tetragon_reload = spawn_tetragon_ingestors(&cfg, &ban_table, &store, &shutdown_rx, &mut tasks);
         spawn_xdp_stats_poller(&enforcers, &shutdown_rx, &mut tasks);
         let peer_client = crate::peer_anti_entropy::spawn_peer_anti_entropy(

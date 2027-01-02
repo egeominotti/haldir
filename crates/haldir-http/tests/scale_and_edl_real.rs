@@ -226,6 +226,32 @@ async fn edl_blocklist_feed_auth_etag_formats_allowlist_and_reload() {
         .expect("new token accepted");
     assert_eq!(r_new.status(), reqwest::StatusCode::OK);
 
+    // 10. STIX 2.1 bundle feed (`GET /_haldir/admin/stix-bundle.json`) honors auth, ETag/304, and allowlist
+    let stix_r = client
+        .get(format!("{base}/_haldir/admin/stix-bundle.json"))
+        .header("Authorization", "Bearer edl-feed-token-v2")
+        .send()
+        .await
+        .expect("get stix");
+    assert_eq!(stix_r.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        stix_r.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/stix+json;version=2.1")
+    );
+    let stix_etag = stix_r.headers().get("etag").and_then(|v| v.to_str().ok()).expect("stix etag").to_owned();
+    let stix_body = stix_r.text().await.expect("stix body");
+    assert!(stix_body.contains("\"spec_version\": \"2.1\""));
+    assert!(stix_body.contains("203.0.113.10"));
+    assert!(!stix_body.contains("198.51.100."), "allowlisted subnet must never leak into STIX");
+    let stix_304 = client
+        .get(format!("{base}/_haldir/admin/stix-bundle.json"))
+        .header("Authorization", "Bearer edl-feed-token-v2")
+        .header("If-None-Match", &stix_etag)
+        .send()
+        .await
+        .expect("stix 304");
+    assert_eq!(stix_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
     let _ = shutdown_tx.send(true);
     let _ = task.await;
 }

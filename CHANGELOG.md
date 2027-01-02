@@ -5,6 +5,37 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.31] - 2027-01-02
+
+Blue-Team Supremacy Waves 1–3: full SOC/SIEM/CTI interoperability, native Blue-Team MCP server, SigmaHQ detection parity, inbound Threat-Intel EDL sync, tamper-evident PQ-signed forensic evidence bundles, and opt-in AI/LLM Prompt Injection & MCP Tool-Poisoning Guard — preserving 100% of existing modes, zero mocks, `unsafe_code = "forbid"`, zero `ring`, 24 Kani CBMC proofs, and 22 `cargo-fuzz` targets.
+
+### Added
+
+- **MITRE ATT&CK / ATLAS / D3FEND & Rich OCSF 1.1.0 (`crates/haldir-core/src/mitre.rs`, `crates/haldir-enforce/src/sinks/alerts_format.rs`, `crates/haldir-cli/src/report/mitre.rs`):**
+  - Pure Sans-IO taxonomy mapping every Haldir audit event and enforcement action onto MITRE ATT&CK, MITRE ATLAS, and D3FEND IDs.
+  - Enriched OCSF v1.1.0 Detection Finding (`class_uid: 2004`) alerts with structured `attacks[]`, `observables[]`, `finding_info.analytic`, and `unmapped.d3fend`.
+  - Added `## MITRE ATT&CK, ATLAS & D3FEND` coverage matrix to `haldir report` (Markdown & JSON).
+- **Native Defender-Facing Blue-Team MCP Stdio Server (`haldir mcp` — `crates/haldir-core/src/mcp_defender*.rs`, `crates/haldir-cli/src/mcp_cmd/`, `fuzz/fuzz_targets/fuzz_mcp_defender.rs`):**
+  - Zero-dependency JSON-RPC 2.0 MCP stdio server exposing 9 read-only tools (`haldir_status`, `haldir_list_bans`, `haldir_explain_ip`, `haldir_search_audit`, `haldir_list_campaigns`, `haldir_mitre_summary`, `haldir_list_canaries`, `haldir_check_request`, `haldir_export_stix`) and 2 resources (`haldir://status`, `haldir://stix-bundle`) by default.
+  - Opt-in policy-gated `--allow-actions --max-ban-ttl-secs <SECS>` enables reversible `haldir_ban_cidr` (rejecting allowlisted CIDRs, loopback, unspecified, link-local, supernets, and TTL > cap), live daemon `haldir_unban` (via `ops_cidr::unban_target_cmd`), and `haldir_canary_generate`.
+- **Authenticated STIX 2.1 Feed & 7 Official SigmaHQ Rules (`crates/haldir-core/src/stix.rs`, `crates/haldir-http/src/stix_feed.rs`, `crates/haldir-cli/src/report/stix.rs`, `deploy/sigma/*.yml`):**
+  - Added `GET`/`HEAD /_haldir/admin/stix-bundle.json` (`application/stix+json;version=2.1`, `ETag`/`304`, async SQLite audit reads, allowlist-filtered, authenticated via `http.blocklist_feed_token_env` or admin read auth) and `haldir report --format stix2` (including `--fleet`).
+  - Shipped 7 schema-validated SigmaHQ YAML detection rules in `deploy/sigma/` covering canary trips, AI tarpit, zero-rule WAF, cross-IP credential replay, Tetragon kernel RCE, Beacon DOM canary, and AI Guard prompt injection.
+- **Zero-FP Web/Proxy/Linux SigmaHQ Parity (`crates/haldir-core/src/exploit_traps/oast.rs`, `crates/haldir-core/src/waf/header_values.rs`, `crates/haldir-cli/src/tetragon_policy.rs`, `deploy/tetragon/haldir-anti-rce-privesc.yaml`):**
+  - Added Teddy-SIMD-accelerated `ExploitTrapKind::OastCallbackProbe` (strict DNS label boundaries across OAST callback domains, including bare `oast.pro`), F5 BIG-IP `/mgmt/tm/util/bash`, and `WafFindingKind::SuspiciousUserAgent`.
+  - Added Cilium Tetragon `sys_openat` write-only (`Mask: "67"`) Linux persistence guard (`/etc/ld.so.preload`, `/etc/sudoers*`, `/etc/cron.d/`, `/etc/crontab`, `/var/spool/cron/`, `/etc/systemd/system/`, `/root/.ssh/authorized_keys`).
+- **Inbound Threat-Intel EDL Feed Sync (`[[enforce.threat_intel_feeds]]` — `crates/haldir-core/src/threat_intel.rs`, `crates/haldir-enforce/src/{threat_intel_sync.rs,ban_table/}`, `crates/haldir-cli/src/runtime_background.rs`, `fuzz/fuzz_targets/fuzz_threat_intel_feed.rs`):**
+  - Polls FireHOL `.netset`, Spamhaus DROP, MISP, or plain IP/CIDR feeds into a dedicated lock-free `GlobalSnapshot.feed_rules` snapshot (`BanTable::replace_feed_rules` with atomic allowlist re-filtering, never interfering with or tombstoning local Haldir bans).
+  - Added **24th Kani CBMC proof** (`prove_threat_intel_never_admits_allowlisted_or_loopback`) and strict URL/non-routable-supernet guards.
+- **BLAKE3 Hash-Chained Audit Ledger & `ML-DSA-65` Signed Forensic Bundle (`crates/haldir-core/src/ledger.rs`, `crates/haldir-cli/src/report/bundle.rs`):**
+  - Added `haldir report --bundle <DIR>` exporting `report.md`, `report.json`, `stix-bundle.json`, `events.json`, `ledger.json`, `manifest.json`, `manifest.sig` (NIST FIPS 204 `ML-DSA-65` over domain-separated `haldir-forensic-bundle-v1`), and `manifest.pub`.
+  - Added `haldir verify-bundle <DIR> [--pubkey <PATH>]` offline fail-closed verifier rejecting symlinks, modified artifacts, broken hash chains, unexpected files/manifest keys, or invalid `ML-DSA-65` signatures.
+- **Opt-In AI/LLM Prompt Injection, Unicode Smuggling & MCP Tool-Poisoning Guard (`[waf.ai_guard]` — `crates/haldir-core/src/waf/ai_guard.rs`, `crates/haldir-http/src/zero_rule_waf.rs`, `crates/haldir-edge-core/src/config.rs`, `packages/haldir-edge`, `fuzz/fuzz_targets/fuzz_ai_guard.rs`):**
+  - Zero-LLM, bounded `<= 64 KiB` O(N) guard on configurable LLM/MCP endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/api/generate`, `/api/chat`, `/mcp`) across both native Linux and `@haldir/edge` WASM.
+  - Detects raw UTF-8 **and** RFC 8259 JSON-escaped (`\uXXXX` + UTF-16 surrogate pairs `\udb40\udcXX`) Unicode Tag/BiDi smuggling (sparing UK subdivision flag emoji and normal RTL isolates), chat-template role-token smuggling, compound system-prompt exfiltration, and MCP `<IMPORTANT>` tool poisoning.
+- **Fuzzing & Kani:**
+  - Added 3 new `libfuzzer-sys` targets (`fuzz_ai_guard`, `fuzz_mcp_defender`, `fuzz_threat_intel_feed` — **22 targets total**, enforced in CI) and synced all **24 Kani CBMC proofs**.
+
 ## [0.3.30] - 2027-01-02
 
 Four additive deployment & detection slices preserving 100% of existing Haldir server modes, zero-mock guarantees, `unsafe_code = "forbid"`, and TLA+/Kani invariants: **Haldir Edge (`@haldir/edge` WASM)**, **Haldir Beacon (`@haldir/beacon` passive micro-sensor)**, **Multi-Host SNI Reverse Proxy + Health-Checked Pools + Gzip + Automatic ACME v2 TLS**, and **`haldir watch` zero-proxy-edit access-log tailer**, plus Bun toolchain migration and 2 new fuzz targets (19 total).

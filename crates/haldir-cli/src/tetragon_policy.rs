@@ -7,9 +7,9 @@ use clap::ValueEnum;
 use crate::error::CliError;
 use crate::tetragon_detect::{
     DEFAULT_BACKEND_BINARIES, DetectedRuntimeBinaries, FILELESS_FD_EXEC_PREFIXES,
-    RCE_CHILD_POSTFIXES, SENSITIVE_HOST_FILES, SHELL_POSTFIXES, WEBSHELL_EXTENSIONS,
-    WRITABLE_EXEC_PREFIXES,
-    detect_runtime_binaries, expand_java_spawn_helpers, is_node_binary,
+    LINUX_PERSISTENCE_WRITE_FILES, RCE_CHILD_POSTFIXES, SENSITIVE_HOST_FILES, SHELL_POSTFIXES,
+    WEBSHELL_EXTENSIONS, WRITABLE_EXEC_PREFIXES, detect_runtime_binaries,
+    expand_java_spawn_helpers, is_node_binary,
 };
 
 mod yaml;
@@ -163,6 +163,16 @@ fn render(
     // 5. Host credential reads by web/app workers.
     let files = both(Some((0, "Prefix", SENSITIVE_HOST_FILES)));
     positions.write_hook(y, ("security_file_open", false), &[(0, "file")], None, &files)?;
+
+    // 5b. Linux persistence write/create guard (SigmaHQ T1574.006/T1548.003/T1053.003/T1543.002).
+    // Mask 67 = O_WRONLY (1) | O_RDWR (2) | O_CREAT (64): spares read-only `ld.so` startup opens.
+    let persist_rules = [(&binaries, &[][..]), (&unpriv, SYS_ADMIN)].map(|(bins, not_caps)| Rule {
+        bins,
+        not_caps,
+        args: vec![(1, "Prefix", LINUX_PERSISTENCE_WRITE_FILES), (2, "Mask", &["67"])],
+        kill: enforce,
+    });
+    positions.write_hook(y, ("sys_openat", true), &[(1, "string"), (2, "int")], None, &persist_rules)?;
 
     // 6. Optional webshell drop / code immutability guard inside configured app directories.
     if !app_dirs.is_empty() {

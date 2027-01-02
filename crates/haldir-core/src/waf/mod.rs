@@ -1,3 +1,4 @@
+mod ai_guard;
 mod anomaly;
 mod binary_body;
 mod byte_flags;
@@ -42,6 +43,10 @@ use serde::{Deserialize, Serialize};
 use crate::canonical::normalize_path_cow;
 use crate::policy::WafConfig;
 
+pub use ai_guard::{
+    AiGuardConfig, DEFAULT_AI_GUARD_MAX_SCAN_BYTES, MAX_AI_GUARD_PATHS, MAX_AI_GUARD_SCAN_BYTES,
+    inspect_ai_guard, matches_ai_guard_path,
+};
 pub use anomaly::{AdaptiveRateGuard, MAX_RATE_TRACKED_IPS, detect_protocol_anomaly};
 pub use json_body::opens_json;
 pub use login_guard::{LoginAttemptGuard, LoginPathClass, MAX_LOGIN_TRACKED_IPS, classify_login_submission};
@@ -75,6 +80,10 @@ pub enum WafFindingKind {
     ScriptProbeFlood,
     NotFoundProbeFlood,
     LoginBruteForce,
+    SuspiciousUserAgent,
+    PromptInjection,
+    UnicodeInstructionSmuggling,
+    McpToolPoisoning,
 }
 
 impl WafFindingKind {
@@ -92,6 +101,10 @@ impl WafFindingKind {
             Self::ScriptProbeFlood => "script_probe_flood",
             Self::NotFoundProbeFlood => "not_found_probe_flood",
             Self::LoginBruteForce => "login_brute_force",
+            Self::SuspiciousUserAgent => "suspicious_user_agent",
+            Self::PromptInjection => "prompt_injection",
+            Self::UnicodeInstructionSmuggling => "unicode_instruction_smuggling",
+            Self::McpToolPoisoning => "mcp_tool_poisoning",
         }
     }
 
@@ -173,6 +186,12 @@ pub fn inspect_request_checked(cfg: &WafConfig, req: &WafRequestView<'_>) -> Opt
         return Some(f);
     }
     if let Some(f) = inspect_body(cfg, req, &mut stack, &mut scratch) {
+        return Some(f);
+    }
+    if cfg.ai_guard.enabled
+        && let Some(body) = req.body
+        && let Some(f) = ai_guard::inspect_ai_guard(&cfg.ai_guard, req.path, body)
+    {
         return Some(f);
     }
     if let Some(f) = header_values::inspect_headers(cfg, req.headers, &mut stack, &mut scratch) {

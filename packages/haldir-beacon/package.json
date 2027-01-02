@@ -1,6 +1,6 @@
 {
   "name": "@haldir/beacon",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "description": "Passive, zero-PII, ~2 KB browser automation & DOM-canary micro-sensor for Haldir and @haldir/edge",
   "type": "module",
   "license": "Apache-2.0",

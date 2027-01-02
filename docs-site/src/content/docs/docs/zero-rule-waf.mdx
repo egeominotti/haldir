@@ -107,6 +107,8 @@ The syntactic detectors read every query parameter, the path as a whole and each
 | Rate guard (`rate_limit_rpm`) | Too many requests per minute from one client. |
 | Script and 404 probe guard (`script_probe_threshold`) | A client that tries many different scripts, backups or secret files in two minutes. |
 | Login attempt guard (`login_attempt_limit`) | Slow password guessing over 24 hours. |
+| Suspicious scanner User-Agents (`protocol_anomalies`) | Known offensive/exploitation scanner User-Agents (Nuclei, sqlmap, Nikto, Havij, Masscan, etc.) while sparing normal browsers, `curl`, and crawlers. |
+| AI/LLM & MCP firewall (`[waf.ai_guard]`, opt-in, off by default) | Prompt injection, raw & JSON-escaped Unicode Tag/BiDi smuggling, chat-template role-token smuggling, and MCP `<IMPORTANT>` tool poisoning on configured LLM/MCP endpoints (Linux & `@haldir/edge` WASM). |
 | Response leak guard (`response_dlp_enabled`, inline only, off by default) | Your app accidentally sending `/etc/passwd`, private keys or secret files back to a client. |
 
 Every match returns a structured `WafFinding` (`kind`, `fingerprint`, `location`), increments `haldir_waf_detections_total{kind,mode}`, and writes a flat SIEM warning ([repeats in `detect` mode are coalesced](../waf-sinks/#siem-logging)) plus a SQLite WAL audit event that joins multi-layer kill-chain correlation automatically.
@@ -234,6 +236,30 @@ Matching ignores case, trailing slashes, percent-encoding, and anything after a 
 - **Counters live in memory** and start again from zero when Haldir restarts.
 
 To keep false alarms low, prefer `allowlist_cidrs` or a higher limit over adding a login page to `exclude_paths`, which turns off every WAF check on that page.
+
+<span id="ai-guard" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## AI/LLM & MCP firewall (`[waf.ai_guard]`)
+
+If your application exposes LLM chat, agent, or MCP endpoints (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/api/generate`, `/api/chat`, `/mcp`), enable the opt-in zero-LLM **`[waf.ai_guard]`** module. It runs in bounded `O(n)` time (`<= 64 KiB`, zero defender LLM calls) across both native Linux Haldir (`inline` + `haldir check`) and `@haldir/edge` WebAssembly, and hot-reloads on `SIGHUP`:
+
+- **Unicode instruction smuggling (`detect_unicode_smuggling`):** catches invisible Unicode Tag blocks (`U+E0001..U+E007F`), BiDi overrides (`U+202D`, `U+202E`), and zero-width steganography — across **both raw UTF-8 and RFC 8259 JSON escapes** (`\uXXXX` and UTF-16 surrogate pairs `\udb40\udcXX` emitted by `json.dumps()`), while sparing legitimate UK subdivision flag emoji (`U+1F3F4` / `\ud83c\udff4...`) and normal RTL Arabic/Hebrew isolates.
+- **Prompt injection & role-token smuggling (`detect_prompt_injection`):** catches chat-template control tokens (`<|im_start|>system`, `[INST]<<SYS>>`, etc., including JSON-escaped forms) and compound instruction-override + system-prompt exfiltration payloads without flagging ordinary prose or technical discussions about prompt injection.
+- **MCP tool poisoning (`detect_mcp_tool_poisoning`):** catches hidden `<IMPORTANT>...</IMPORTANT>` exfiltration instructions (`~/.ssh`, `~/.aws`, `.env`, `do not mention this to the user`) and cross-tool shadowing payloads.
+
+```toml title="haldir.toml (opt-in AI/LLM & MCP firewall)"
+[waf]
+enabled = true
+mode = "tarpit" # or "block" | "detect"
+
+[waf.ai_guard]
+enabled = true
+paths = ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/api/generate", "/api/chat", "/mcp"]
+detect_unicode_smuggling = true
+detect_prompt_injection = true
+detect_mcp_tool_poisoning = true
+max_scan_bytes = 32768 # 1..=65536 (raises body inspect limit on configured AI paths only)
+```
 
 <span id="exclude-paths" style={{ display: 'block', scrollMarginTop: '5rem' }} />
 

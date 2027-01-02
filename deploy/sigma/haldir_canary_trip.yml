@@ -1,0 +1,32 @@
+title: Haldir Canary Token or Hidden Bait Tripped
+id: 6c8f3a10-4b2e-4f19-9a7d-100000000001
+status: stable
+description: Detects an external actor triggering a Haldir cryptographic canary credential, route trap, semantic nonce, or MCP bait tool.
+author: Haldir Project
+date: 2027-01-02
+logsource:
+    product: haldir
+    service: audit
+detection:
+    selection:
+        target: 'haldir::audit'
+        event_kind: 'security_audit'
+        canary_kind|contains:
+            - 'route'
+            - 'aws_access_key'
+            - 'bearer_token'
+            - 'api_key'
+            - 'ssh_pub_key'
+            - 'semantic_nonce'
+            - 'mcp_bait_tool'
+    condition: selection
+falsepositives:
+    - Authorized red-team exercises intentionally probing planted canary tokens
+level: high
+tags:
+    - attack.initial_access
+    - attack.credential_access
+    - attack.t1552.001
+    - attack.t1595.002
+    - d3fend.d3_dtp
+    - d3fend.d3_dc

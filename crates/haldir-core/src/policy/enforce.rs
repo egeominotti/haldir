@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ConfigError, FirewallBackend};
+use crate::threat_intel::{ThreatIntelFeedConfig, validate_threat_intel_feeds};
 
 /// Hard cap on simultaneously configured peer federation targets.
 pub const MAX_PEER_URLS: usize = 32;
@@ -42,6 +43,7 @@ pub struct EnforceConfig {
     pub outbox_max_attempts: u32,
     pub outbox_initial_backoff_ms: u64,
     pub outbox_max_backoff_ms: u64,
+    pub threat_intel_feeds: Vec<ThreatIntelFeedConfig>,
 }
 
 impl Default for EnforceConfig {
@@ -80,6 +82,7 @@ impl Default for EnforceConfig {
             outbox_max_attempts: 10,
             outbox_initial_backoff_ms: 500,
             outbox_max_backoff_ms: 60_000,
+            threat_intel_feeds: Vec::new(),
         }
     }
 }
@@ -129,6 +132,7 @@ impl EnforceConfig {
                 reason: "must be >= outbox_initial_backoff_ms",
             });
         }
+        validate_threat_intel_feeds(&self.threat_intel_feeds)?;
         self.validate_sinks()
     }
 

@@ -1,6 +1,6 @@
 {
   "name": "@haldir/edge",
-  "version": "0.3.30",
+  "version": "0.3.31",
   "description": "Web Standard Edge runtime for Haldir active deception, zero-rule WAF, and cognitive tarpit powered by haldir-core WebAssembly",
   "license": "Apache-2.0",
   "type": "module",

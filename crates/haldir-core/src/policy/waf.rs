@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
+use crate::waf::AiGuardConfig;
 
 /// Default bounded number of POST/PUT/PATCH body bytes inspected by the opt-in WAF.
 pub const DEFAULT_WAF_INSPECT_POST_BODY_BYTES: usize = 8192;
@@ -102,6 +103,7 @@ pub struct WafConfig {
     pub response_dlp_enabled: bool,
     pub response_dlp_mode: WafMode,
     pub response_dlp_max_bytes: usize,
+    pub ai_guard: AiGuardConfig,
 }
 
 impl Default for WafConfig {
@@ -129,6 +131,7 @@ impl Default for WafConfig {
             response_dlp_enabled: false,
             response_dlp_mode: WafMode::Block,
             response_dlp_max_bytes: DEFAULT_RESPONSE_DLP_MAX_BYTES,
+            ai_guard: AiGuardConfig::default(),
         }
     }
 }
@@ -184,6 +187,7 @@ impl WafConfig {
                 reason: "must not contain blank entries",
             });
         }
+        self.ai_guard.validate()?;
         Ok(())
     }
 }

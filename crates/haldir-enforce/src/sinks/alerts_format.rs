@@ -1,6 +1,9 @@
 use std::net::IpAddr;
 
-use haldir_core::{ActorKey, EnforcementAction, EnforcementCommand, canonical_ip};
+use haldir_core::{
+    ActorKey, EnforcementAction, EnforcementCommand, MitreFramework, MitreRef, canonical_ip,
+    classify_action_mitre,
+};
 use serde_json::{Value, json};
 
 use crate::encode_hex_lower;
@@ -17,6 +20,7 @@ pub(super) struct CommandSummary {
     pub(super) discord_color: u32,
     pub(super) idem_hex: String,
     pub(super) idem_prefix: String,
+    pub(super) mitre_refs: Vec<MitreRef>,
 }
 
 pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
@@ -111,6 +115,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
                 0x0034_98DB,
             ),
         };
+    let mitre_refs = classify_action_mitre(&cmd.action, None);
     CommandSummary {
         action,
         disposition,
@@ -122,6 +127,7 @@ pub(super) fn summarize_command(cmd: &EnforcementCommand) -> CommandSummary {
         discord_color,
         idem_hex,
         idem_prefix,
+        mitre_refs,
     }
 }
 
@@ -181,29 +187,65 @@ pub(super) fn format_discord(s: &CommandSummary, created_at_ms: u64) -> Value {
 }
 
 pub(super) fn format_ocsf(s: &CommandSummary, created_at_ms: u64) -> Value {
-    let src_endpoint = if let Some(ip) = s.src_ip {
-        json!({ "ip": ip.to_string() })
+    let (src_endpoint, observables) = if let Some(ip) = s.src_ip {
+        let ip_str = ip.to_string();
+        (
+            json!({ "ip": ip_str }),
+            vec![json!({ "name": "src_endpoint.ip", "type": "IP Address", "type_id": 2, "value": ip_str })],
+        )
     } else if let Some(cidr) = s.src_cidr.as_deref() {
-        json!({ "subnet_uid": cidr })
+        (
+            json!({ "subnet_uid": cidr }),
+            vec![json!({ "name": "src_endpoint.subnet_uid", "type": "Subnet", "type_id": 24, "value": cidr })],
+        )
     } else {
-        json!({})
+        (
+            json!({}),
+            vec![json!({ "name": "finding_info.target", "type": "Other", "type_id": 99, "value": s.target })],
+        )
     };
+    let attacks: Vec<Value> = s
+        .mitre_refs
+        .iter()
+        .filter(|r| matches!(r.framework, MitreFramework::Attack | MitreFramework::Atlas))
+        .map(|r| {
+            json!({
+                "version": if r.framework == MitreFramework::Atlas { "ATLAS" } else { "v15" },
+                "tactic": { "name": r.tactic },
+                "technique": { "uid": r.id, "name": r.name },
+            })
+        })
+        .collect();
+    let d3fend: Vec<&str> = s
+        .mitre_refs
+        .iter()
+        .filter(|r| r.framework == MitreFramework::D3fend)
+        .map(|r| r.id.as_ref())
+        .collect();
     json!({
         "class_uid": 2004,
         "category_uid": 2,
         "activity_id": 1,
         "severity_id": s.severity_id,
+        "status_id": 1,
+        "state_id": 1,
+        "confidence_id": 3,
         "time": created_at_ms,
         "metadata": {
-            "product": { "name": "Haldir", "vendor_name": "Haldir" },
+            "product": { "name": "Haldir", "vendor_name": "Haldir", "version": env!("CARGO_PKG_VERSION") },
             "version": "1.1.0"
         },
         "finding_info": {
             "uid": s.idem_hex,
             "title": format!("Haldir Enforcement: {}", s.action),
+            "types": [s.action],
+            "analytic": { "name": "Haldir Deception & Zero-Rule Engine", "type": "Rule", "type_id": 1 }
         },
         "src_endpoint": src_endpoint,
+        "observables": observables,
+        "attacks": attacks,
         "action": s.action,
         "disposition": s.disposition,
+        "unmapped": { "ttl_secs": s.ttl_secs, "d3fend": d3fend },
     })
 }
