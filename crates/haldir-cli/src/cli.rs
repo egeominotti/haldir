@@ -10,6 +10,7 @@ pub use crate::cli_args::{
 };
 use crate::profiles::InitProfile;
 use crate::update_cmd::LibcArg;
+use crate::watch_cmd::WatchArgs;
 
 /// Haldir — active deception, anti-AI cognitive tarpit, and wire-speed containment daemon.
 #[derive(Debug, Parser)]
@@ -284,4 +285,6 @@ pub enum Commands {
     },
     /// Confine any backend process under Linux Landlock W^X + NO_NEW_PRIVS and exec it directly.
     Sandbox(SandboxArgs),
+    /// Tail Caddy/Nginx/Apache access logs without editing reverse proxy configs and enforce bans.
+    Watch(WatchArgs),
 }

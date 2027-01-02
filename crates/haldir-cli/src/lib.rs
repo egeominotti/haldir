@@ -73,6 +73,9 @@ pub mod top;
 pub mod update_cmd;
 mod update_http;
 mod update_install;
+pub mod watch_cmd;
+mod watch_detect;
+mod watch_tail;
 mod watchdog;
 mod update_systemd;
 pub mod wp_plugin;
@@ -145,5 +148,6 @@ pub use secrets::{LoadedSecrets, load_keyring_for_config, load_secrets_for_confi
 pub use status_reload_cmd::{StatusOutput, format_status_output, run_status};
 pub use telemetry::{LogOutput, build_metrics_renderer, init_tracing};
 pub use update_cmd::{LibcArg, UpdateOptions, UpdateOutput, format_update_output, run_update};
+pub use watch_cmd::{WatchArgs, WatchFormatArg, WatchSummary, run_watch, run_watch_with_config};
 pub use watchdog::Watchdog;
 pub use wp_plugin::{derive_wp_semantic_token, emit_wp_plugin, render_wp_mu_plugin};

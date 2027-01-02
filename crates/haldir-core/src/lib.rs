@@ -24,6 +24,7 @@ pub mod sentinel;
 pub mod tarpit;
 pub mod vfs;
 pub mod waf;
+pub mod watch_log;
 
 pub use actor::{
     ActorKey, canonical_ip, canonical_net, compute_http_fingerprint, parse_forwarded_ip,
@@ -131,3 +132,4 @@ pub use waf::{
     is_inline_404_probe_path, is_path_excluded, is_probeable_script_path, opens_json,
     script_probe_path_hash, script_probe_slot,
 };
+pub use watch_log::{ParsedAccessLog, WatchLogFormat, parse_access_log_line};

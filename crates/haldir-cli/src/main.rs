@@ -213,6 +213,23 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         Commands::Tetragon { action } => dispatch_tetragon(action),
         Commands::Peer { action } => run_with_runtime(dispatch_peer(action)),
         Commands::Sandbox(args) => dispatch_sandbox(args),
+        Commands::Watch(args) => {
+            let as_json = args.json;
+            let summary = run_with_runtime(haldir_cli::run_watch(args))?;
+            if as_json {
+                print_json(&summary)
+            } else {
+                print_text(&format!(
+                    "watch complete: lines={} parsed={} threats={} bans={} shadow={} allowlisted={}\n",
+                    summary.lines_read,
+                    summary.lines_parsed,
+                    summary.threats_detected,
+                    summary.bans_enqueued,
+                    summary.shadow_audits,
+                    summary.allowlisted_skipped,
+                ))
+            }
+        }
     }
 }
 
