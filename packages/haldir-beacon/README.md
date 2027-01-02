@@ -1,6 +1,6 @@
 # `@haldir/beacon`
 
-Ultra-lightweight (`~2 KB` minified, zero dependencies, zero cookies, zero PII, zero canvas fingerprinting) passive browser micro-sensor for **Haldir** (`[http.beacon]`) and **`@haldir/edge`**.
+Ultra-lightweight (`3.48 KB` minified / `1.56 KB` gzip, zero dependencies, zero cookies, zero PII, zero canvas fingerprinting) passive browser micro-sensor for **Haldir** (`[http.beacon]`) and **`@haldir/edge`**.
 
 ## What It Detects
 - `navigator.webdriver` & non-native prototype overrides

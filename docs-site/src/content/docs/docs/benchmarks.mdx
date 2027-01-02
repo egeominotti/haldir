@@ -1,6 +1,6 @@
 ---
 title: Benchmarks & Proofs
-description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level & Haldir Sentinel Edge AI profiling (callgrind, heaptrack, vPMU), 19-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 22 Kani proofs, 16 fuzz targets, Landlock/SBOM hardening, and tool comparison.
+description: Haldir-Bench scorecard, throughput under full tarpit load, Proxmox KVM function-level, 16-shard scale-pack & @haldir/edge WASM profiling (callgrind, heaptrack, vPMU), 19-domain E2E & 6-VM K_6 chaos suites, TLA+ (everystate), 23 Kani proofs, 19 fuzz targets, Landlock/SBOM hardening, and tool comparison.
 head:
   - tag: title
     content: 'Haldir benchmarks, throughput and formal proofs'
@@ -20,7 +20,7 @@ Every number here is a measurement from a recorded run, with the setup stated ne
 - **Speed:** ~67k checks/s over TCP and ~79k checks/s over a Unix socket on 2 cores, with the WAF, exploit traps and Landlock on. Median latency is under 1 ms.
 - **Footprint:** a ~14.7 MiB binary that uses ~10–18 MiB of memory in production.
 - **Cost asymmetry:** trapped attackers cause 0 requests to your app and 0 LLM calls on the defender side.
-- **Verification:** 22 Kani proofs, TLA+ models checked against real Rust traces, and 16 fuzz targets.
+- **Verification:** 23 Kani proofs, TLA+ models checked against real Rust traces, and 19 fuzz targets.
 
 ### Terms used on this page
 
@@ -189,6 +189,19 @@ Each optimization was kept only after a measurable win on Proxmox KVM: a dedicat
 
 The result was verified end-to-end behind a real Nginx `auth_request`: 3,768,952 requests over `/run/haldir/check.sock` with p99 718 µs. Clean requests were allowed with `Link` / `X-Request-Id`, SQLi went to the tarpit, `/.env` went to the canary decoy, the admin port answered `404` on `:9090/_haldir/check`, and Landlock `ABI::V5` was active.
 
+### v0.3.28 & v0.3.30: 16-shard scale pack and `@haldir/edge` WASM on Bun
+
+Measured back-to-back in ephemeral 16-vCPU Proxmox KVM Debian 13 Linux `6.12.118`–`6.12.124` VMs (`AMD Ryzen 9 9950X`, `--cpu host --balloon 0`, ASLR off, `VM 906` purged cleanly):
+
+| Workload | Before | After | Delta / Speedup |
+| --- | ---: | ---: | --- |
+| 16-thread `BanTable` ban-storm (`16k` preloaded IP bans, 12 writers + 4 readers) | 36,619 bans/s | **290,445 bans/s** (peak `302,639`) | **7.93× (+693%)** via 16 cache-line-aligned `ArcSwap` shards |
+| 16-thread live UDS `ScriptProbeGuard` storm (cores 0–7 daemon / 8–15 client) | 22,778 req/s | **226,066 req/s** (peak `242,095`) | **9.92× (+892%)** via 16-shard WAF guard |
+| 16-thread live UDS `LoginAttemptGuard` storm | 16,335 req/s | **258,921 req/s** (peak `259,087`) | **15.85× (+1,485%)** via 16-shard login guard |
+| `@haldir/edge` WASM on Bun `1.5.0` (2,000-req soak + live daemon EDL sync + `behavior.kv`) | — | **67,022 req/s** (`p50 0.009 ms`, `p99 0.081 ms`) | `809,149 B` release `.wasm`, zero `unsafe`, 0 errors |
+
+Also verified live on Linux `6.12.118` under Landlock `ABI::V5` (`NoNewPrivs=1`): automatic RFC 8555 ACME v2 HTTP-01 issuance (`0600` PEM) + live TLS 1.3 SNI multi-host round-robin + gzip + passive failover, live HTTPS `@haldir/beacon` (`3.48 KB`) emitting `FLAG_BEACON_DOM_CANARY` (bit 14) into both `server-behavior.kv.gz` and `edge-behavior.kv`, closed-loop `haldir-sentinel-train extract-kv` (`parse_errors=0`) -> ML-DSA-65 `.hmdl`, and live `haldir watch` over Caddy JSON + Nginx Combined logs.
+
 ### v0.3.25: Cognitive Goal-Sink and native TLS JA4
 
 <Aside type="note" title="Measured in an ephemeral Proxmox KVM VM">
@@ -222,7 +235,7 @@ Measured in real time in an ephemeral Proxmox KVM VM (1,208 sessions, 42,966 req
 Haldir's safety rules (the allowlist always wins, the Sentinel never blocks directly, nothing outlives its ban, and so on) are checked by machine, not only by tests.
 
 - **TLA+** describes the system as a model and checks every reachable state with `everystate`, a Rust model checker that needs no JVM. A refinement check compares real Rust execution traces against the model.
-- **Kani** (22 proofs) proves properties of the Rust code itself for all inputs within its bounds.
+- **Kani** (23 proofs) proves properties of the Rust code itself for all inputs within its bounds.
 - **`loom`** checks concurrent code, and **DST** (deterministic simulation testing) replays faults from fixed seeds.
 - Userspace code forbids `unsafe_code`, apart from `aya::Pod` marker impls for the eBPF map types, and denies panics.
 
@@ -256,7 +269,7 @@ haldir eval --seed 1
 ### Kani proofs
 
 <details>
-<summary>All 22 Kani proof harnesses</summary>
+<summary>All 23 Kani proof harnesses</summary>
 
 | Crate / module | `#[kani::proof]` harness | Proven property |
 | --- | --- | --- |
@@ -267,6 +280,7 @@ haldir eval --seed 1
 | `haldir-core::canary` | `verify_stateless_frame_no_panic_and_tamper_rejected` | Panic-free frame decode; rejects 1-bit tamper |
 | `haldir-core::canary` | `verify_ct_eq_bytes_length_and_equality` | Constant-time equality enforces exact length and byte match |
 | `haldir-core::canonical` | `verify_normalize_path_no_panic_and_clean` | Canonical fast path admits no NUL, `%`, backslash, `//`, `/.` or `/..`; percent-decoding never emits NUL or grows the input |
+| `haldir-core::edl` | `prove_edl_never_emits_allowlisted_or_tarpit_by_default` | Proves EDL feed (`/_haldir/admin/blocklist.txt`) never emits allowlisted hosts, IPv4-mapped IPv6 aliases, supernets containing allowlisted hosts, NAT session bans, or default-mode tarpits |
 | `haldir-core::ja4` | `verify_ja4_client_hello_parser_never_panics_and_validates` | Panic-free pure Sans-IO TLS ClientHello FoxIO JA4 parsing, GREASE filtering, and exact 36-byte ASCII format bounds |
 | `haldir-core::proxy_v2` | `verify_parse_proxy_v2_no_panic_and_bounds` | Panic-free 64-byte parse with `HEADER_LEN <= consumed <= len` |
 | `haldir-core::classifier` | `verify_allowlist_and_zero_fp_invariants` | Allowlist (IPv4-mapped IPv6), zero-FP benign, fail-open, monotonic epoch |
@@ -284,7 +298,7 @@ haldir eval --seed 1
 
 ### Fuzzing and supply-chain hardening
 
-- **16 coverage-guided `cargo-fuzz` targets:** `fuzz_canonical`, `fuzz_proxy_v2`, `fuzz_sanitizer`, `fuzz_camouflage`, `fuzz_exploit_traps`, `fuzz_vfs_shell`, `fuzz_tetragon_json`, `fuzz_waf`, `fuzz_decoy_redis`, `fuzz_decoy_mysql`, `fuzz_decoy_elastic`, `fuzz_decoy_postgres`, `fuzz_response_dlp`, `fuzz_hmdl_parser`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`.
+- **19 coverage-guided `cargo-fuzz` targets:** `fuzz_beacon`, `fuzz_behavior_kv`, `fuzz_camouflage`, `fuzz_canonical`, `fuzz_decoy_elastic`, `fuzz_decoy_mysql`, `fuzz_decoy_postgres`, `fuzz_decoy_redis`, `fuzz_exploit_traps`, `fuzz_hmdl_parser`, `fuzz_proxy_v2`, `fuzz_response_dlp`, `fuzz_sanitizer`, `fuzz_sentinel_wire`, `fuzz_tarpit_sink`, `fuzz_tetragon_json`, `fuzz_vfs_shell`, `fuzz_waf`, `fuzz_watch_log`.
 - **Dependency policy:** `deny.toml` (`cargo-deny` + `cargo-audit`) bans `ring` and mock crates.
 - **Sandboxing:** Linux Landlock `ABI::V5` confines Haldir before its async runtime starts (pre-Tokio), and `haldir sandbox -- <CMD>` does the same for your backend.
 - **Binaries:** Full RELRO/PIE and Static PIE, verified with `readelf`, and signed CycloneDX 1.5 SBOMs (`haldir-sbom.cdx.json`).

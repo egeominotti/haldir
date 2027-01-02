@@ -52,7 +52,8 @@ The installer picks a static `musl` build by default (`--libc auto|musl|glibc`),
 **Where to go next:**
 
 - Install it as a service: [systemd](#systemd) or [Docker Compose](#docker).
-- Connect it to your reverse proxy: [Reverse Proxies](./proxies/).
+- Connect it to your reverse proxy, run Haldir as a multi-host ACME proxy, or tail existing access logs with `haldir watch`: [Reverse Proxies](./proxies/).
+- Run on Cloudflare Workers, Vercel Edge, Next.js, Bun, or add the passive browser micro-sensor: [Edge WASM & Beacon](./edge-and-beacon/).
 - Watch before you block: start in shadow mode (`shadow_mode = true`), which records what Haldir would do and bans nobody. See the [rollout guide](./rollout/).
 - Look up any setting: [Configuration](./configuration/).
 
@@ -221,7 +222,7 @@ sudo haldir update --offline-dir ./bundle --restart-systemd --json
 sudo sh install.sh --offline-dir ./bundle --systemd --json
 
 # Pin exact version and verify GitHub Sigstore build provenance via `gh`
-sh install.sh --version v0.3.25 --verify-attestation
+sh install.sh --version v0.3.30 --verify-attestation
 
 # Non-destructive preflight: binary, config, TLS PEM, 0600 keys, /sys/fs/bpf XDP, live daemon
 haldir doctor

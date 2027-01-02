@@ -107,6 +107,7 @@ export default defineConfig({
           label: 'Integrate',
           items: [
             { label: 'Reverse proxies', slug: 'docs/proxies' },
+            { label: 'Edge WASM & Beacon', slug: 'docs/edge-and-beacon' },
             { label: 'WAF bridge & ban sinks', slug: 'docs/waf-sinks' },
           ],
         },

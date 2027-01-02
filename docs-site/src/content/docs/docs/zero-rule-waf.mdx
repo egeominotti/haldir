@@ -163,6 +163,7 @@ All keys live under `[waf]` in `haldir.toml`. Unknown keys are rejected (`deny_u
 | `protocol_anomalies` | `bool` | `true` | Enable HTTP/1.0 browser contradiction, spoofed header, and HPP detector |
 | `inspect_post_body_bytes` | `usize` | `8192` | Bounded prefix (`8 KiB` default, hard cap `65536`; `0` disables write-body inspection, as `haldir init --auto` sets it for Apache) |
 | `rate_limit_rpm` | `u32` | `120` | Sliding-window requests per minute per client: an IP address, or for IPv6 the prefix of `enforce.ipv6_prefix_ban_len` if that is set (`0` disables `AdaptiveRateGuard`) |
+| `rate_guard_max_tracked_ips` | `usize` | `8192` | Concurrent unique client IPs tracked by the 16-shard sliding-window rate guard (`1024..=131072`; hot-reloaded on `SIGHUP`) |
 | `script_probe_threshold` | `u32` | `6` | Distinct non-core script, suspicious secret/backup file, or inline `404` probes in 120s before trapping (`0` disables, for sites with a script for each page or with redirects from old `.php`/`.aspx` addresses; hard max `32`; core CMS scripts & authenticated `/wp-admin/` exempt) |
 | `login_attempt_limit` | `u32` | `150` | Sign-in `POST`s allowed per client in a rolling 24 hours (`0` disables; hard max `10000`) |
 | `login_paths` | `string[]` | `["login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login"]` | Sign-in paths; setting it **replaces** the built-in list (max `64` entries) |
@@ -188,7 +189,8 @@ syntactic_nosqli = true
 inspect_multipart = true
 protocol_anomalies = true
 inspect_post_body_bytes = 8192   # hard max: 65536 (0 disables body inspection)
-rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (capped at 8192 tracked IPs; clean static assets exempt)
+rate_limit_rpm = 120             # 0 disables AdaptiveRateGuard (clean static assets exempt)
+rate_guard_max_tracked_ips = 8192 # 1024..=131072 concurrent tracked IPs across 16 shards (SIGHUP resizable)
 script_probe_threshold = 6       # 0 disables ScriptProbeGuard / inline 404 probe trap (max 32; core & logged-in /wp-admin/ exempt)
 login_attempt_limit = 150        # sign-in POSTs per client in 24 h (0 disables LoginAttemptGuard)
 # login_paths = ["login", "log-in", "log_in", "signin", "sign-in", "sign_in", "logon", "loginpost", "wp-login"]  # setting it replaces the built-in list

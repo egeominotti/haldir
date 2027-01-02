@@ -1,6 +1,6 @@
 # `@haldir/edge`
 
-Web Standard Edge runtime for **Haldir** — active deception, polymorphic web canaries, zero-rule WAF, WordPress user-enumeration decoys, cognitive adaptive tarpit sink, response DLP, and zero-PII v1 Action|Reaction behavioral KV logging — powered by Haldir's TLA+/Kani-verified `haldir-core` compiled to WebAssembly (`~760 KiB` release `.wasm`, zero npm runtime dependencies).
+Web Standard Edge runtime for **Haldir** — active deception, polymorphic web canaries, zero-rule WAF, WordPress user-enumeration decoys, cognitive adaptive tarpit sink, `@haldir/beacon` browser micro-sensor ingest, response DLP, and zero-PII v1 Action|Reaction behavioral KV logging — powered by Haldir's TLA+/Kani-verified `haldir-core` compiled to WebAssembly (`~809 KiB` release `.wasm`, zero runtime dependencies).
 
 Runs identically on **Cloudflare Workers**, **Vercel Edge / Next.js Middleware**, **Bun**, **Deno**, and **Node.js (Express / Connect / Fastify / `node:http`)**.
 
@@ -39,6 +39,8 @@ const edge = await createHaldirEdge({
     exploitTraps: true,
     wafEnabled: true,
     dlpEnabled: true,
+    beaconEnabled: true,
+    beaconAction: "tarpit_on_canary",
     behaviorKvEnabled: true,
   },
   onBehaviorKv: (line) => console.log(line),

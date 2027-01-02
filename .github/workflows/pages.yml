@@ -53,6 +53,7 @@ jobs:
           test -f docs-site/dist/docs/index.html
           test -f docs-site/dist/docs/detection/index.html
           test -f docs-site/dist/docs/proxies/index.html
+          test -f docs-site/dist/docs/edge-and-beacon/index.html
           test -f docs-site/dist/docs/waf-sinks/index.html
           test -f docs-site/dist/docs/cli/index.html
           test -f docs-site/dist/docs/benchmarks/index.html

@@ -11,7 +11,7 @@ Central registry of Haldir's architectural design documents, formal verification
 | [docs/SECURITY.md](../SECURITY.md) | Threat model, passive boundary, stealth, zero-rule WAF, PQ crypto, Landlock, supply chain | Active |
 | [docs/RELIABILITY.md](../RELIABILITY.md) | Standard verification paths, runtime telemetry signals, golden journeys | Active |
 | [docs/QUALITY_SCORE.md](../QUALITY_SCORE.md) | Per-domain/per-layer grades & verified Proxmox KVM benchmark baselines | Active |
-| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.3.0` tracker | Active |
+| [docs/PLANS.md](../PLANS.md) | Plan lifecycle, Formal-First Playbook, mechanical rule promotion, `v0.2.5`→`v0.3.30` tracker | Active |
 | [docs/product-specs/index.md](../product-specs/index.md) | Subsystem product specs and acceptance criteria | Active |
 
 ## 2. Historical Architecture Specs & Plans (`docs/superpowers/`)
@@ -33,7 +33,9 @@ Central registry of Haldir's architectural design documents, formal verification
 | [2026-12-22-v035-stack-agnostic-hardening-design.md](../superpowers/specs/2026-12-22-v035-stack-agnostic-hardening-design.md) | `v0.3.5` stack-agnostic red-team hardening: native IPv6 `/128` immediate lock, GET-navigable `?sync_token=` Goal-Sink links, format-faithful artifact decoys, anti-oracle uniform routing, natural REST slugs, and stack-agnostic constitution | Implemented (`feat/v035-stack-agnostic-hardening`) |
 | [2026-12-22-v035-stack-agnostic-hardening.md](../superpowers/plans/2026-12-22-v035-stack-agnostic-hardening.md) | Implementation plan for `v0.3.5` stack-agnostic red-team hardening (`b4425f5`, `a033bce`, `60fff12`, Task 3 docs) | Completed (`feat/v035-stack-agnostic-hardening`) |
 | [2026-12-30-top-redesign-design.md](../superpowers/specs/2026-12-30-top-redesign-design.md) | `haldir top` designed again: one row for each attacker, the story with the evidence, plain words | Completed (`v0.3.18`) |
-| [2026-12-30-decoys-that-hold-design.md](../superpowers/specs/2026-12-30-decoys-that-hold-design.md) | Decoys that hold: one invented company per node, planted keys of one's own for each visitor, a way deeper in that ends with an encrypted archive | Completed (unreleased) |
+| [2026-12-30-decoys-that-hold-design.md](../superpowers/specs/2026-12-30-decoys-that-hold-design.md) | Decoys that hold: one invented company per node, planted keys of one's own for each visitor, a way deeper in that ends with an encrypted archive | Shipped (`v0.3.19`) |
+| [2027-01-02-haldir-edge-design.md](../superpowers/specs/2027-01-02-haldir-edge-design.md) | Haldir Edge (`@haldir/edge`): pure-Safe `haldir-edge-core` + `haldir-wasm` + Web Standard TS runtime + pluggable `BanStore` (`EdlSyncBanStore`) | Shipped (`v0.3.30`) |
+| [2027-01-02-haldir-edge.md](../superpowers/plans/2027-01-02-haldir-edge.md) | Implementation plan for `@haldir/edge` (Slice 1) | Completed (`v0.3.30`) |
 
 ## 3. Formal TLA+ Specifications (`formal/tla/`)
 
@@ -48,7 +50,7 @@ Verified via `./scripts/verify-tla.sh` (Rust-native `everystate v0.4.13` with SH
 | [HaldirRelease.tla](../../formal/tla/HaldirRelease.tla) | [HaldirRelease.cfg](../../formal/tla/HaldirRelease.cfg), [HaldirReleasePf.cfg](../../formal/tla/HaldirReleasePf.cfg) | How a ban leaves the drivers: an unban is not undone by a command on its way, an entry without a time limit of its own (`pf`, Cloudflare) goes when its ban ends, a second ban in force keeps it, neither a reboot nor a reload of the host firewall loses the kernel entries, nor does a file of saved rules bring back old ones, also when shadow mode ends while the daemon runs |
 | [HaldirSafetyTrace.tla](../../formal/tla/HaldirSafetyTrace.tla) | [HaldirSafetyTrace.cfg](../../formal/tla/HaldirSafetyTrace.cfg) | Code-to-model trace refinement verifying real Rust traces exported by `crates/haldir-sim/examples/export_tla_trace.rs` refine `HaldirSafety.tla` |
 
-## 4. Kani CBMC Bounded Proofs (22 Harnesses)
+## 4. Kani CBMC Bounded Proofs (23 Harnesses)
 
 Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core && cargo kani -p haldir-ebpf-common`:
 
@@ -59,6 +61,7 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/classifier/kani_proofs.rs` | 2 | Classifier allowlist precedence, containment monotonicity, & IPv6 `/64` `TarpitCidr`/`DropCidr` NAT-safety |
 | `crates/haldir-core/src/classifier/peer.rs` | 1 | Peer-sync allowlist/action safety & public plaintext `http://` guard |
 | `crates/haldir-core/src/classifier/peer_mesh.rs` | 1 | Peer revocation & anti-entropy convergence safety |
+| `crates/haldir-core/src/edl.rs` | 1 | EDL feed (`/_haldir/admin/blocklist.txt`) allowlist, IPv4-mapped IPv6, supernet, NAT-session & default tarpit exclusion safety |
 | `crates/haldir-core/src/ja4.rs` | 1 | Pure Sans-IO TLS ClientHello FoxIO JA4 parser panic-freedom, GREASE filtering & output format bounds |
 | `crates/haldir-core/src/proxy_v2.rs` | 1 | PROXY protocol v2 binary header parser bounds (zero panic/OOB) |
 | `crates/haldir-core/src/router/kani_proofs.rs` | 1 | Router bulkhead permit & token budget bounds |
@@ -68,9 +71,9 @@ Verified in CI (`formal-kani` job) and locally via `cargo kani -p haldir-core &&
 | `crates/haldir-core/src/waf/kani_proofs.rs` | 4 | Zero-Rule WAF bounded decoding, traversal exclusion, `AdaptiveRateGuard`, `ScriptProbeGuard` bounds/dedup, and panic-freedom |
 | `crates/haldir-ebpf-common/src/lib.rs` | 2 | XDP `evaluate_xdp_lookup` & `evaluate_xdp_lookup_with_cidr` allowlist & tarpit precedence |
 
-## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 16 Targets)
+## 5. Coverage-Guided Fuzz Targets (`fuzz/fuzz_targets/`, 19 Targets)
 
-`fuzz_canonical.rs`, `fuzz_proxy_v2.rs`, `fuzz_sanitizer.rs`, `fuzz_camouflage.rs`, `fuzz_exploit_traps.rs`, `fuzz_vfs_shell.rs`, `fuzz_tetragon_json.rs`, `fuzz_waf.rs`, `fuzz_decoy_redis.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_elastic.rs`, `fuzz_decoy_postgres.rs`, `fuzz_response_dlp.rs`, `fuzz_hmdl_parser.rs`, `fuzz_sentinel_wire.rs`, and `fuzz_tarpit_sink.rs`.
+`fuzz_beacon.rs`, `fuzz_behavior_kv.rs`, `fuzz_camouflage.rs`, `fuzz_canonical.rs`, `fuzz_decoy_elastic.rs`, `fuzz_decoy_mysql.rs`, `fuzz_decoy_postgres.rs`, `fuzz_decoy_redis.rs`, `fuzz_exploit_traps.rs`, `fuzz_hmdl_parser.rs`, `fuzz_proxy_v2.rs`, `fuzz_response_dlp.rs`, `fuzz_sanitizer.rs`, `fuzz_sentinel_wire.rs`, `fuzz_tarpit_sink.rs`, `fuzz_tetragon_json.rs`, `fuzz_vfs_shell.rs`, `fuzz_waf.rs`, and `fuzz_watch_log.rs`.
 
 ## 6. Project-Local Engineering Skills (`.agents/skills/`)
 

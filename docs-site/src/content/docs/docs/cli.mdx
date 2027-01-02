@@ -89,6 +89,7 @@ A daemon that already has a database or `haldir-node.key` at that path below its
 | --- | --- | --- |
 | `haldir init` | Creates keys (mode `0600`), a starter `haldir.toml` and the SQLite WAL database. With `--auto`, it detects your setup and writes a production-hardened config | `--output haldir.toml`, `--data-dir ./haldir-data`, `--profile default\|wordpress\|api\|mcp\|k8s`, `--auto`, `--force` |
 | `haldir run` | Starts the daemon (HTTP, SSH and enforcement) | `--config <path>`, `--quiet` |
+| `haldir watch` | Tails Caddy JSON or Nginx/Apache Combined access logs without changing proxy configs, enforcing durable SQLite WAL bans | `--config <path>`, `--log <path>` (repeatable, required), `--format auto\|caddy-json\|nginx-combined` (default `auto`), `--from-start`, `--once`, `--poll-ms 250`, `--json` |
 | `haldir validate-config` | Parses and checks `haldir.toml` without opening any port | `--config <path>` |
 | `haldir reload` | Checks `haldir.toml`, then applies it to the running daemon with `SIGHUP`, without downtime. See [Reload](#sighup) | `--config <path>`, `--pid <pid>`, `--json` |
 | `haldir update` | Updates Haldir from SHA-256-verified GitHub Releases, or rolls back | `--version latest`, `--check`, `--rollback`, `--offline-dir <dir>`, `--libc auto\|musl\|glibc`, `--restart-systemd`, `--target-bin <path>` (default: the running binary), `--base-url <https-url>` (release mirror), `--dry-run`, `-f`/`--force`, `--json` |
@@ -114,7 +115,7 @@ A canary is a fake secret, route or key that only an attacker would ever use. Ba
 | `haldir canary list` | Lists all canaries, active and revoked, without showing their secrets | `--config <path>`, `--json` |
 | `haldir canary revoke` | Revokes a canary by its 16-character hex ID | `--id <16-hex-id>`, `--config <path>` |
 | `haldir canary plant` | Plants decoy files on the host and a matching Cilium Tetragon policy that reports who reads them | `--config <path>`, `--dir <path>`, `--tetragon-out <path>`, `--force` |
-| `haldir emit-bait` | Prints a bait snippet for your stack or proxy, or the `robots.txt` `Disallow:` line | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails\|robots` (default `html`), `--config <path>`, `--output <path>` |
+| `haldir emit-bait` | Prints a bait snippet for your stack or proxy, `robots.txt` `Disallow:` line, or `@haldir/beacon` `<script>` snippet | `--format html\|nginx\|caddy\|wordpress\|laravel\|express\|nextjs\|fastapi\|django\|go\|spring\|aspnet\|rails\|robots\|beacon` (default `html`), `--config <path>`, `--output <path>` |
 | `haldir emit-wp-plugin` | Shorthand for `haldir emit-bait --format wordpress` (`haldir-canary-comment.php`) | `--config <path>`, `--output <path>` |
 
 <Aside type="caution" title="Reload after adding or revoking canaries">
@@ -210,13 +211,17 @@ haldir sandbox --ro /var/www/html --rw /var/www/html/wp-content/uploads --rw /tm
 # Test configured Slack, Discord, or OCSF alert sink (supports *_env and alert_auth_header_env)
 haldir test-alert --config /etc/haldir/haldir.toml
 
-# Emit passive HTML/header canary bait or robots.txt Disallow prefix (14 formats: html, nginx, caddy, wordpress, laravel, express, nextjs, fastapi, django, go, spring, aspnet, rails, robots)
+# Emit passive HTML/header canary bait, robots.txt Disallow prefix, or @haldir/beacon snippet (15 formats)
 haldir emit-bait --format robots --config /etc/haldir/haldir.toml
+haldir emit-bait --format beacon --config /etc/haldir/haldir.toml
 haldir emit-bait --format express --config /etc/haldir/haldir.toml
 # nginx: include the file in the location that has proxy_pass, and repeat outer proxy_set_header/add_header lines there
 haldir emit-bait --format nginx --config /etc/haldir/haldir.toml --output /etc/nginx/snippets/haldir-bait.conf
 haldir emit-bait --format wordpress --config /etc/haldir/haldir.toml \
   --output /var/www/html/wp-content/mu-plugins/haldir-canary-comment.php
+
+# Zero-proxy-edit access-log watcher (auto-detects Caddy JSON and Nginx/Apache Combined; rotation-safe)
+haldir watch --config /etc/haldir/haldir.toml --log /var/log/caddy/access.log --log /var/log/nginx/access.log
 ```
 
 ### Health and admin endpoints
@@ -228,6 +233,7 @@ The control-plane admin listener (`http.admin_listen_addr`, default `127.0.0.1:9
 | `GET /healthz` | Liveness probe (`200 OK`) for systemd, load balancers and a Kubernetes `livenessProbe` |
 | `GET /readyz` | Readiness probe for `readinessProbe`: answers `200` with `{"status":"ready"}` once the listener is serving. It runs no dependency checks |
 | `GET /_haldir/admin/bans` | JSON list of the bans currently in memory. `allowlisted: true` marks one that the allowlist overrules |
+| `GET` / `HEAD /_haldir/admin/blocklist.txt` | Authenticated plain-text EDL / URL-Table blocklist (`?family=all\|v4\|v6`, `?verdict=drop\|all`, `?format=plain\|cidr\|nginx\|haproxy`, `ETag`/`304`) for perimeter firewalls and `@haldir/edge` |
 | `POST /_haldir/admin/unban` | Lifts a ban at once (`{"ip":"..."}` or `{"cidr":"2001:db8::/64"}`), signed with `X-Haldir-Signature-256` when `HALDIR_INGEST_SECRET` is set. See below for the answer |
 | `GET /_haldir/admin/bait-snippet` | The live web-bait snippet, for proxy header injection or HTML templates |
 
@@ -328,8 +334,8 @@ Most settings apply on reload; a few need a restart. [Configuration](../configur
 
 | Scope | Configuration keys |
 | --- | --- |
-| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs` (HTTP, SSH, Tetragon, Decoy, `BanTable`, firewall, XDP, PeerSync, Cloudflare, CrowdSec), `shadow_mode` (all subsystems), `trusted_proxies` (HTTP & SSH), `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, **TLS & Peer mTLS/PQ keys & instant revocation** (`http.tls_cert_path`/`tls_key_path` on TCP + QUIC/HTTP/3, plus `http.peer_allowed_cidrs`, `http.peer_ml_dsa_verify_keys`, `http.peer_tls_revoked_serials`, `http.peer_revoked_node_ids`, and `http.peer_tls_cert_path`/`peer_tls_key_path`/`peer_tls_client_ca_path`), `[waf]` (all Zero-Rule WAF toggles including XXE/SSTI/NoSQLi/multipart, `script_probe_threshold`, `response_dlp_*`, `mode`, `inspect_post_body_bytes`, `rate_limit_rpm`, `login_attempt_limit`, `login_*_paths`, `exclude_paths`), `[sentinel]` (`mode`, `shadow_threshold`, `tarpit_threshold`, `anomaly_enforce`, `anomaly_mse_threshold`, `min_window_events`, `tarpit_ttl_secs`, `HALDIR_SENTINEL_SECRET`), `http.maze_template`, `http.tarpit_sink`, `http.upstream_header_timeout_secs`, `http.auto_camouflage`, `http.camouflage_probe_url`, `http.exploit_traps`, `http.inject_web_canaries`, `http.inject_json_canaries`, `http.bait_path_prefix`, `http.allowed_origin`, `http.enable_websocket`, `http.preserve_host`, `http.client_ip_header`, SSH auth policy (`accepted_credentials`, `allow_any_publickey`, `reject_first_n_auth_attempts`), cached stealth/JSON-LD/SourceMap/MCP web bait, SQLite canaries, `[canary]` keyring, `HALDIR_INGEST_SECRET`, `HALDIR_PEER_SECRET` and the `ML-DSA-65` keypair (incoming and outgoing requests), the webhook secret, `[classifier]` |
-| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.check_unix_socket`, `http.peer_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.max_connections_per_ip`, turning TLS on or off (`http.tls_cert_path`, `http.peer_tls_cert_path`), `http.enable_http2`, `http.enable_http3`, `http.http3_listen_addr`, `http.inline_proxy_permits`, `http.tarpit_permits`; in `[ssh]`: `enabled`, `listen_addr`, `banner`, `host_key_path`, `proxy_protocol_v2`, `ssh_tarpit_permits`, `max_session_duration_secs`; in `[sentinel]`: `enabled`, `socket_path`, `secret_env`, `queue_capacity`; any change in `[tetragon]`, `[decoy_services]`, `[router]`, `[storage]`, `[llm]`, `[enforce]` (including the client certificate for outgoing peer requests and the Cloudflare, CrowdSec and alert credentials) and `[observability]` |
+| Hot-reloaded (`ArcSwap`) | `allowlist_cidrs` (HTTP, SSH, Tetragon, Decoy, `BanTable`, firewall, XDP, PeerSync, Cloudflare, CrowdSec), `shadow_mode` (all subsystems), `trusted_proxies` (HTTP & SSH), `nat_safe_inline_blocking`, `heuristic_blocking`, `blocked_ai_sink`, **TLS & Peer mTLS/PQ keys & instant revocation** (`http.tls_cert_path`/`tls_key_path` on TCP + QUIC/HTTP/3, per-route SNI certs, `http.blocklist_feed_token_env` & `http.blocklist_feed_allowed_cidrs`, plus `http.peer_allowed_cidrs`, `http.peer_ml_dsa_verify_keys`, `http.peer_tls_revoked_serials`, `http.peer_revoked_node_ids`, and `http.peer_tls_cert_path`/`peer_tls_key_path`/`peer_tls_client_ca_path`), `[http.beacon]` (all keys), `http.proxy.routes` / `compress_responses` / `unhealthy_threshold`, `[waf]` (all Zero-Rule WAF toggles including XXE/SSTI/NoSQLi/multipart, `rate_guard_max_tracked_ips`, `script_probe_threshold`, `response_dlp_*`, `mode`, `inspect_post_body_bytes`, `rate_limit_rpm`, `login_attempt_limit`, `login_*_paths`, `exclude_paths`), `[sentinel]` (`mode`, `shadow_threshold`, `tarpit_threshold`, `anomaly_enforce`, `anomaly_mse_threshold`, `min_window_events`, `tarpit_ttl_secs`, `HALDIR_SENTINEL_SECRET`), `observability.behavior_kv_allow_sample_bps`, `http.maze_template`, `http.tarpit_sink`, `http.upstream_header_timeout_secs`, `http.auto_camouflage`, `http.camouflage_probe_url`, `http.exploit_traps`, `http.inject_web_canaries`, `http.inject_json_canaries`, `http.bait_path_prefix`, `http.allowed_origin`, `http.enable_websocket`, `http.preserve_host`, `http.client_ip_header`, SSH auth policy (`accepted_credentials`, `allow_any_publickey`, `reject_first_n_auth_attempts`), cached stealth/JSON-LD/SourceMap/MCP web bait, SQLite canaries, `[canary]` keyring, `HALDIR_INGEST_SECRET`, `HALDIR_PEER_SECRET` and the `ML-DSA-65` keypair (incoming and outgoing requests), the webhook secret, `[classifier]` |
+| Restart required | `mode`, `http.enabled`, `http.listen_addr`, `http.admin_listen_addr`, `http.check_listen_addr`, `http.check_unix_socket`, `http.peer_listen_addr`, `http.upstream_url`, `http.proxy_protocol_v2`, `http.max_connections_per_ip`, turning TLS on or off (`http.tls_cert_path`, `http.peer_tls_cert_path`, per-route TLS), `http.proxy.health_interval_secs`, `[http.proxy.acme]`, `http.enable_http2`, `http.enable_http3`, `http.http3_listen_addr`, `http.inline_proxy_permits`, `http.tarpit_permits`; in `[ssh]`: `enabled`, `listen_addr`, `banner`, `host_key_path`, `proxy_protocol_v2`, `ssh_tarpit_permits`, `max_session_duration_secs`; in `[sentinel]`: `enabled`, `socket_path`, `secret_env`, `queue_capacity`; any change in `[tetragon]`, `[decoy_services]`, `[router]`, `[storage]`, `[llm]`, `[enforce]` (including the client certificate for outgoing peer requests and the Cloudflare, CrowdSec and alert credentials), and `[observability]` (except `behavior_kv_allow_sample_bps`) |
 
 A reload that finds changed restart-only settings names them in a warning (`fields=[...]`), and so does every later one until the daemon is restarted or the change is reverted. `haldir reload` prints their number, which is also the gauge `haldir_config_restart_required`. Until then the listeners keep working as they were started.
 
@@ -378,6 +384,7 @@ Haldir never takes a key or token as a plain value in `haldir.toml`. Load secret
 | Peer sync HMAC key | `enforce.peer_secret_env` (unset by default; `haldir peer apply` sets `HALDIR_PEER_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-peer.key` (mode `0600`) |
 | Sentinel IPC BLAKE3 key | `sentinel.secret_env` (`HALDIR_SENTINEL_SECRET`) → `{VAR}_FILE` → `<data_dir>/haldir-sentinel.key` (mode `0600`) |
 | Ingest & webhook HMAC | `*_env` (`HALDIR_INGEST_SECRET`, `HALDIR_WEBHOOK_SECRET`, sink tokens) → `{VAR}_FILE` |
+| EDL blocklist feed token | `http.blocklist_feed_token_env` (read-only Bearer/Basic token for `/_haldir/admin/blocklist.txt` only) → `{VAR}_FILE` |
 | `ML-DSA-65` webhook & peer-sync keypair | `HALDIR_ML_DSA_PK_FILE` + `HALDIR_ML_DSA_SK_FILE` → `<data_dir>/haldir-mldsa65.pk` (mode `0644`) and `haldir-mldsa65.sk` (mode `0600`) |
 | LLM API keys | Direct environment variables named by `llm.tier1_api_key_env` / `llm.tier2_api_key_env` |
 
@@ -398,7 +405,7 @@ After that, edit the file and `active_key_version`, then run `sudo systemctl rel
 
 ### Landlock sandbox
 
-On Linux 5.13 and later, `haldir run` confines itself with Landlock `ABI::V5` before its async runtime starts (pre-Tokio). It can read only the paths it needs, including the parent directories of every configured `*_FILE` secret, and write only its data directories. SQLite uses `PRAGMA temp_store = MEMORY`. The `haldir_landlock_enforced` gauge shows whether the sandbox is active.
+On Linux 5.13 and later, `haldir run` confines itself with Landlock `ABI::V5` before its async runtime starts (pre-Tokio). It can read only the paths it needs, including per-route TLS PEMs, `acme.ca_cert_path`, and the parent directories of every configured `*_FILE` secret, and write only its data directories (including `observability.behavior_kv_path` and `http.proxy.acme.storage_dir` when enabled). SQLite uses `PRAGMA temp_store = MEMORY`. The `haldir_landlock_enforced` gauge shows whether the sandbox is active.
 
 ### Logs for your SIEM
 

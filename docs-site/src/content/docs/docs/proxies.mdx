@@ -1194,6 +1194,66 @@ If Haldir ends the TLS connection, the app has to read `X-Forwarded-Proto` to kn
 
 The redirects that a web server makes itself, such as from `/shop` to `/shop/`, still say `http://`, and in nginx they also name the port of the app. In nginx, `absolute_redirect off;` solves both. With Apache, visitors need a redirect from port 80 to HTTPS.
 
+<span id="multi-host-acme" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Built-in multi-host reverse proxy and ACME TLS
+
+If you do not want a separate reverse proxy on a new server, `mode = "inline"` can terminate TLS and route multiple hostnames itself via `[http.proxy]`, `[[http.proxy.routes]]`, and `[http.proxy.acme]`. Existing single-`upstream_url` inline and `forward_auth` setups behind Nginx or Caddy continue working unchanged.
+
+- **Virtual-host routing:** matches `exact host > *.domain wildcard > *` (up to 256 routes, up to 32 upstreams per route), balancing across health-checked round-robin pools with active `health_path` probes and passive failover (`unhealthy_threshold`).
+- **Response compression:** set `http.proxy.compress_responses = true` for opt-in gzip compression when clients send `Accept-Encoding: gzip`.
+- **Automatic ACME v2 TLS:** `[http.proxy.acme]` implements RFC 8555 HTTP-01 challenges and pure-Safe-Rust PKCS#10 DER CSR signing (`ES256` on `aws-lc-rs`, zero `ring`), writes atomic `0600` PEMs into `storage_dir` (auto-allowlisted RW in Linux Landlock `ABI::V5`), and hot-swaps certificates into the live TLS 1.3 `X25519MLKEM768` SNI store.
+- **Hot reload:** adding or editing `[[http.proxy.routes]]`, `compress_responses`, `unhealthy_threshold`, or per-route TLS PEM paths applies on `SIGHUP` (`haldir reload`); changing `[http.proxy.acme]` or `health_interval_secs` needs a restart.
+
+```toml title="haldir.toml (multi-host SNI reverse proxy + automatic ACME v2 TLS)"
+mode = "inline"
+shadow_mode = false
+
+[http]
+listen_addr = "0.0.0.0:443"
+admin_listen_addr = "127.0.0.1:9090"
+exploit_traps = true
+
+[http.proxy]
+compress_responses = true
+health_interval_secs = 15
+unhealthy_threshold = 3
+
+[[http.proxy.routes]]
+host = "shop.example.com"
+upstreams = ["http://127.0.0.1:3001", "http://127.0.0.1:3002"]
+health_path = "/healthz"
+preserve_host = true
+
+[[http.proxy.routes]]
+host = "*.api.example.com"
+upstreams = ["http://127.0.0.1:4000"]
+preserve_host = true
+
+[http.proxy.acme]
+enabled = true
+contact_email = "ops@example.com"
+domains = ["shop.example.com"]
+storage_dir = "/var/lib/haldir/acme"
+http01_listen_addr = "0.0.0.0:80"
+```
+
+<span id="haldir-watch" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Zero-proxy-edit log tailing (`haldir watch`)
+
+When you cannot edit an existing Caddy, Nginx, or Apache configuration right away, run `haldir watch` against its access logs instead. It auto-detects **Caddy JSON** and **Nginx/Apache Combined** lines, survives log rotation (inode changes and `copytruncate`), evaluates every line through `haldir-core` canaries, exploit traps, and the Zero-Rule WAF, and enqueues durable bans in SQLite WAL while honoring `allowlist_cidrs`, `shadow_mode`, and `/xmlrpc.php` (`ObserveOnly`).
+
+```bash title="Tail Caddy or Nginx/Apache logs without editing proxy configs"
+# Continuous live tail (auto-detects Caddy JSON and Nginx/Apache Combined)
+haldir watch --config /etc/haldir/haldir.toml \
+  --log /var/log/caddy/access.log \
+  --log /var/log/nginx/access.log
+
+# One-shot batch replay with JSON summary (CI or incident triage)
+haldir watch --config /etc/haldir/haldir.toml --log /var/log/nginx/access.log --once --json
+```
+
 ## Advanced
 
 Rarely needed: how an inline Haldir sizes itself, and how to renew a certificate that Haldir serves itself.

@@ -22,15 +22,15 @@ Classic WAFs like Cloudflare, ModSecurity and AWS WAF match regex rules written 
 
 **3. Block.** Haldir bans by IP, by session and by IPv6 `/64`, and shares the bans across all your nodes through a peer mesh. On Linux it can drop banned traffic at wire speed with XDP. An optional [zero-rule WAF](https://egeominotti.github.io/haldir/docs/zero-rule-waf/) stops SQLi, XSS and shell injection without any regex rules to maintain. [Parallel Deception & Hardening](https://egeominotti.github.io/haldir/docs/parallel-deception/)
 
-An optional ~369 KiB [Sentinel](https://egeominotti.github.io/haldir/docs/sentinel/) sidecar runs a behavioral model, trained on your own logs, to catch stealthy browser agents and rotating-UA scrapers that never touch a trap.
+An optional ~369 KiB [Sentinel](https://egeominotti.github.io/haldir/docs/sentinel/) sidecar runs a behavioral model, trained on your own logs (including compressed Action|Reaction `behavior.kv.gz` logs), to catch stealthy browser agents and rotating-UA scrapers that never touch a trap. An optional `3.48 KB` passive browser micro-sensor ([`@haldir/beacon`](https://egeominotti.github.io/haldir/docs/edge-and-beacon/#haldir-beacon), zero cookies/PII) exposes headless Playwright/CDP automation and invisible DOM honeypots.
 
 ## What you get
 
 - **No LLM bill.** The maze is computed, not generated. The attacker pays for every request.
 - **No rules to maintain.** Detection relies on bait only a machine would follow, not on signature lists you have to keep up to date.
 - **No false alarms in our benchmark.** In the recorded run, 0 of 150 benign requests were flagged as attacks ([what that proves, and what not](https://egeominotti.github.io/haldir/docs/benchmarks/#false-positives)). Start in `shadow_mode = true` to check it on your own traffic.
-- **Works with any stack.** Node/Bun, Python, Go, Rust, Ruby, Java, .NET, PHP/WordPress and static sites, behind nginx, Caddy, Apache, Traefik, Envoy, HAProxy or Kubernetes. [Reverse Proxies](https://egeominotti.github.io/haldir/docs/proxies/)
-- **Small and fast.** A ~14.7 MiB static Linux binary (x64/ARM64) that uses ~10–18 MiB of RAM and handles ~67k checks/s over TCP and ~79k checks/s over a Unix socket on 2 cores.
+- **Works with any stack — server, reverse proxy, log tail, or serverless edge.** Node/Bun, Python, Go, Rust, Ruby, Java, .NET, PHP/WordPress and static sites, behind nginx, Caddy, Apache, Traefik, Envoy, HAProxy or Kubernetes — or as a built-in [multi-host ACME reverse proxy](https://egeominotti.github.io/haldir/docs/proxies/#multi-host-acme), zero-proxy-edit [`haldir watch`](https://egeominotti.github.io/haldir/docs/proxies/#haldir-watch) log tailer, or WebAssembly serverless middleware ([`@haldir/edge`](https://egeominotti.github.io/haldir/docs/edge-and-beacon/#haldir-edge)) for Cloudflare Workers, Vercel Edge, Next.js and Bun. [Reverse Proxies](https://egeominotti.github.io/haldir/docs/proxies/)
+- **Small and fast.** A ~14.7 MiB static Linux binary (x64/ARM64) that uses ~10–26 MiB of RAM, handles ~67k checks/s over TCP (~79k/s over a Unix socket) on 2 cores, scales to 290k bans/s across 16 lock-free shards, and exports an authenticated [EDL blocklist feed](https://egeominotti.github.io/haldir/docs/waf-sinks/#outbox-sinks) for OPNsense, pfSense, MikroTik, FortiGate and `@haldir/edge`.
 - **Self-hosted, free and open source.** Apache-2.0.
 
 ## Quickstart
@@ -87,6 +87,7 @@ haldir doctor       # preflight: checks config, keys, permissions and kernel fea
 haldir update       # update to the latest verified release
 haldir reload       # check haldir.toml and apply it without downtime
 haldir bans list    # see who is banned right now
+haldir watch        # tail Caddy/Nginx/Apache access logs with zero proxy edits
 haldir report       # attacker timelines and campaigns, as Markdown or JSON
 ```
 
@@ -96,7 +97,7 @@ All commands and flags: [CLI reference](https://egeominotti.github.io/haldir/doc
 
 - **Sandboxed by the kernel.** Haldir locks itself down with Linux Landlock before it serves a request, and `haldir sandbox` can confine your backend too.
 - **Fails open.** If Haldir is slow or unreachable, requests go straight to your app, so your site stays up.
-- **Formally checked.** TLA+ models, Kani proofs and `cargo-fuzz` targets cover the core decision logic.
+- **Formally checked.** 6 TLA+ models, 23 Kani proofs and 19 `cargo-fuzz` targets cover the core decision logic.
 - **Verified supply chain.** SHA-256 checked installs, a CycloneDX SBOM, Sigstore provenance, and `cargo-deny`/`cargo-audit` in CI.
 - **Modern protocols.** HTTP/1.1, HTTP/2, HTTP/3 and WebSocket, with post-quantum TLS 1.3 and mTLS for the peer mesh.
 - **Durable.** Bans and counters survive restarts, and logs stream as flat NDJSON for your SIEM.

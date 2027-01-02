@@ -64,10 +64,11 @@ Any web app, API or SSH service, whatever it is written in. Haldir runs on Linux
 Details:
 
 - **Backends:** Bun/Node/Elysia/Next.js, Python/Django/FastAPI, Go, Rust, Ruby/Rails, Java/Spring, .NET, PHP/Laravel/WordPress, and static/SPA sites. Starter profiles only change the decoys; see [Starter Profiles](../#profiles).
+- **Serverless & managed hosting:** [`@haldir/edge`](../edge-and-beacon/#haldir-edge) compiles `haldir-core` to WebAssembly (`~809 KiB`, zero `unsafe`) for Cloudflare Workers, Vercel Edge, Next.js Middleware, Bun, Deno, and Node.js, and pairs with the `3.48 KB` passive [`@haldir/beacon`](../edge-and-beacon/#haldir-beacon) browser micro-sensor.
 - **Releases:** static Linux binaries for x64 and ARM64, verified by SHA-256 at install time. There is also a Docker Compose setup, an air-gapped install from a local bundle, and a build from source for other systems such as macOS and FreeBSD.
 - **Linux-only extras:** XDP, nftables and Tetragon enforcement are optional.
 
-See [Quickstart & Install](../) and [Reverse Proxies](../proxies/).
+See [Quickstart & Install](../), [Reverse Proxies](../proxies/) and [Edge WASM & Beacon](../edge-and-beacon/).
 
 ## How do I try it in a minute?
 
@@ -92,7 +93,7 @@ Such a client is a program that reads what no person sees. Whether a language mo
 
 Usually behind your existing reverse proxy. The proxy asks Haldir about each request and sends the bad ones to the maze; good requests go to your app as before.
 
-Details: the proxy asks on `127.0.0.1:9091/_haldir/check` (`http.check_listen_addr`, as `haldir init` writes it), or over the local Unix domain socket `/run/haldir/check.sock` (`http.check_unix_socket`) to skip loopback TCP, and sends tarpit decisions to the maze listener (`http.listen_addr`, `127.0.0.1:8080` in a generated config). Haldir can also run as an inline reverse proxy or standalone. Configs for Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
+Details: the proxy asks on `127.0.0.1:9091/_haldir/check` (`http.check_listen_addr`, as `haldir init` writes it), or over the local Unix domain socket `/run/haldir/check.sock` (`http.check_unix_socket`) to skip loopback TCP, and sends tarpit decisions to the maze listener (`http.listen_addr`, `127.0.0.1:8080` in a generated config). Haldir can also run as an inline multi-host reverse proxy with automatic ACME v2 TLS (`[http.proxy]`), tail existing Caddy/Nginx/Apache access logs with zero proxy edits (`haldir watch`), run on serverless edges via [`@haldir/edge`](../edge-and-beacon/), or run standalone. Configs for Nginx, Caddy, Apache2, Traefik, Envoy, HAProxy and Kubernetes Ingress are in [Reverse Proxies](../proxies/).
 
 <ForwardAuth id="faq-fwdauth" />
 

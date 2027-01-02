@@ -1,0 +1,204 @@
+---
+title: Edge WASM & Browser Beacon
+description: 'Run Haldir on serverless platforms with @haldir/edge (haldir-core compiled to WebAssembly) and detect Playwright/CDP browser agents with the 3.48 KB zero-PII @haldir/beacon micro-sensor.'
+head:
+  - tag: title
+    content: 'Haldir Edge (@haldir/edge WASM) and @haldir/beacon browser micro-sensor'
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Two opt-in additions extend Haldir beyond a Linux VPS without changing how existing deployments work:
+
+- **`@haldir/edge`:** runs Haldir's TLA+/Kani-verified `haldir-core` directly inside **Cloudflare Workers**, **Vercel Edge**, **Next.js Middleware**, **Bun**, **Deno**, or **Node.js** via WebAssembly (`~809 KiB` release `.wasm`, zero `unsafe`, zero runtime dependencies).
+- **`@haldir/beacon`:** a strictly passive, **`3.48 KB`** (`1.56 KB` gzip), zero-cookie, zero-PII browser micro-sensor that exposes headless Playwright/Puppeteer/CDP automation and invisible DOM honeypot trips — working identically on both native `haldir` servers and `@haldir/edge`.
+
+Both packages are built and tested with **Bun** inside the same repository (`packages/haldir-edge`, `packages/haldir-beacon`).
+
+<span id="haldir-edge" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Haldir Edge (`@haldir/edge`)
+
+Use `@haldir/edge` on hosted or serverless stacks where you do not have root access to a Linux VPS, or in front of a Haldir origin server to drop daemon-banned IPs at the edge via `EdlSyncBanStore`.
+
+### What runs in WebAssembly
+
+`@haldir/edge` compiles `haldir-core` + `haldir-edge-core` (`crates/haldir-wasm`, `unsafe_code = "forbid"`) to `wasm32-unknown-unknown`, keeping the exact detection logic shared with the Rust server:
+
+| Capability | Included in `@haldir/edge` | Notes |
+| --- | :---: | --- |
+| Polymorphic web canaries & stealth `Link`/`X-Request-Id` headers | Yes | Stateless HMAC/BLAKE3 tokens, per-node prefixes |
+| Exploit traps & WordPress user-enumeration decoys | Yes | Includes `/users/{id}`, `/users/me` (`401`), `/?rest_route=`, `/wp-sitemap-users-*.xml` (`404`) |
+| Zero-Rule WAF (SQLi/XSS/Shell/XXE/SSTI/NoSQLi + bounded guards) | Yes | Honors `allowlistCidrs` (with IPv4-mapped IPv6 normalization) and `/xmlrpc.php` `ObserveOnly` |
+| Zero-LLM maze & Cognitive Goal-Sink (`tarpitSink`) | Yes | Per-node `SinkWords` across query + JSON/form `POST`, sanitized by `PassiveOnlySanitizer` |
+| Streaming Response DLP (`dlpEnabled`) | Yes | Inspects text, JSON, and `image/svg+xml`; skips SSE and binary; cancels upstream stream on `502` |
+| Browser Beacon (`beaconEnabled`) | Yes | Serves `b.js`, mints signed nonces `/n`, evaluates telemetry `/t` |
+| Zero-PII v1 `behavior.kv` line emission (`onBehaviorKv`) | Yes | Lossless v1 format accepted directly by `haldir-sentinel-train extract-kv` |
+| Kernel XDP, Cilium Tetragon, Linux Landlock, SSH/TCP decoys | No | Requires a Linux host running the `haldir` server binary |
+
+### Build from source (Bun)
+
+```bash title="Build haldir-wasm and @haldir/edge with Bun"
+./scripts/build-wasm.sh
+cd packages/haldir-edge
+bun install
+bun run build
+bun test
+```
+
+### Quick start
+
+<Tabs>
+  <TabItem label="Cloudflare Worker + Live Daemon EDL">
+```ts title="worker.ts (Cloudflare Worker synced to Haldir EDL feed)"
+import wasmModule from "@haldir/edge/wasm/haldir_wasm_bg.wasm";
+import {
+  createHaldirEdge,
+  EdlSyncBanStore,
+  withCloudflareWorker,
+} from "@haldir/edge";
+
+const edge = await createHaldirEdge({
+  wasmModule,
+  clientIpHeader: "cf-connecting-ip",
+  banStore: new EdlSyncBanStore({
+    feedUrl: "https://haldir-admin.internal/_haldir/admin/blocklist.txt?verdict=all",
+    token: env.HALDIR_FEED_TOKEN,
+    refreshIntervalMs: 30_000,
+  }),
+  config: {
+    nodeSecretHex: env.HALDIR_NODE_SECRET_HEX,     // 64 hex chars (32 bytes)
+    canarySecretHex: env.HALDIR_CANARY_SECRET_HEX, // 64 hex chars (32 bytes)
+    allowedOrigin: "https://shop.example",
+    allowlistCidrs: ["198.51.100.0/24"],
+    exploitTraps: true,
+    wpUsersDecoy: true,
+    wafEnabled: true,
+    wafMode: "tarpit",
+    dlpEnabled: true,
+    beaconEnabled: true,
+    beaconAction: "tarpit_on_canary",
+    behaviorKvEnabled: true,
+  },
+  onBehaviorKv: (line) => console.log(line),
+});
+
+export default withCloudflareWorker(edge, {
+  fetch: (request) => fetch(request),
+});
+```
+  </TabItem>
+  <TabItem label="Next.js / Bun / Node">
+```ts title="middleware.ts (Next.js Edge / Fetch / Node middleware)"
+import {
+  createHaldirEdge,
+  MemoryBanStore,
+  withFetchHandler,
+  withNextMiddleware,
+  withNodeMiddleware,
+} from "@haldir/edge";
+
+const edge = await createHaldirEdge({
+  clientIpHeader: "x-real-ip", // single-hop trusted header only
+  banStore: new MemoryBanStore(4096),
+  config: {
+    nodeSecretHex: process.env.HALDIR_NODE_SECRET_HEX!,
+    canarySecretHex: process.env.HALDIR_CANARY_SECRET_HEX!,
+    allowedOrigin: "https://app.example",
+    exploitTraps: true,
+    wafEnabled: true,
+  },
+});
+
+// Choose the adapter matching your runtime:
+export const middleware = withNextMiddleware(edge);
+// export default { fetch: withFetchHandler(edge, upstreamFetch) }; // Bun / Deno
+// app.use(withNodeMiddleware(edge));                               // Express / Connect / Node
+```
+  </TabItem>
+</Tabs>
+
+### Security rules and `BanStore` adapters
+
+- **Anti-spoofing fail-closed:** `clientIpHeader` accepts only a single-hop header written by your platform (such as `cf-connecting-ip` or `x-real-ip`). Multi-hop headers (`x-forwarded-for`, `forwarded`) are rejected fail-closed at startup; use `getClientIp(request)` if you explicitly parse the trusted right edge of a proxy chain.
+- **Missing IP isolation:** if no client IP can be resolved, stateless traps still run but no shared `"0.0.0.0"` ban entry is ever written.
+- **Fail-open store errors:** if a `BanStore` lookup or write throws, `@haldir/edge` reports the error to `onError` and lets the request pass to your app.
+- **Pluggable `BanStore` adapters:**
+  - `MemoryBanStore(maxEntries)` — bounded in-isolate LRU store (default).
+  - `EdlSyncBanStore({ feedUrl, token, refreshIntervalMs })` — pulls `GET /_haldir/admin/blocklist.txt` from a live `haldir` server with `ETag`/`304`, RFC 5952 IPv6 + IPv4-mapped canonicalization, failure backoff, and last-good-snapshot retention on outage.
+  - `CloudflareKvBanStore` / `CloudflareDoBanStore` — distributed state across Cloudflare Workers isolates.
+
+On Linux `6.12.118` with Bun `1.5.0`, `@haldir/edge` sustained **`67,022 req/s`** (`p50 = 0.009 ms`, `p99 = 0.081 ms`) while syncing live daemon EDL bans and emitting `behavior.kv` rows.
+
+<span id="haldir-beacon" style={{ display: 'block', scrollMarginTop: '5rem' }} />
+
+## Haldir Beacon (`@haldir/beacon`)
+
+Autonomous AI agents running real Playwright or Puppeteer Chromium over residential proxies send valid TLS fingerprints and realistic HTTP headers. `@haldir/beacon` adds a tiny client-side sensor that exposes automation signals invisible at the HTTP layer, without using cookies, tracking IDs, canvas fingerprinting, or personal data.
+
+### What it measures
+
+- **Automation markers:** `navigator.webdriver` (including non-native getter overrides), Playwright/Puppeteer/Selenium/CDP globals (`__playwright__binding__`, `$cdc_*`, `domAutomation`, …), headless viewport / empty `navigator.languages` anomalies.
+- **HTTP vs. JS mismatch:** server-side comparison of the HTTP `User-Agent` header against the browser-reported `navigator.userAgent`.
+- **Synthetic interaction timing:** `event.isTrusted === false` clicks/keystrokes, zero-pointer-movement click bursts, and sub-15 ms post-load automation submissions.
+- **Invisible DOM honeypot canary:** attaches listeners to `[data-haldir-hp]` (or auto-injects an `aria-hidden="true"`, `tabindex="-1"`, off-screen `-9999px` input). Real people and screen readers never interact with it; form-filling bots and AI browser agents frequently do.
+
+### Enable on the Haldir server
+
+`[http.beacon]` is **disabled by default** and hot-reloads on `SIGHUP` without a restart:
+
+```toml title="haldir.toml ([http.beacon])"
+[http.beacon]
+enabled = true
+path_prefix = "/_haldir/b"          # serves /b.js, /n, and accepts POST /t
+action = "tarpit_on_canary"         # "observe" | "tarpit_on_canary" (default) | "tarpit_on_automation"
+```
+
+| `action` | Automation markers (`webdriver` / CDP / headless) | Invisible DOM honeypot filled (`d = true`) |
+| --- | --- | --- |
+| `"observe"` | Logged in `behavior.kv.gz` & metrics only | Logged only (never tarpits) |
+| `"tarpit_on_canary"` *(default)* | Logged in `behavior.kv.gz` & metrics only (zero FP on privacy browsers) | Immediate tarpit (`allowlist_cidrs` still immune) |
+| `"tarpit_on_automation"` | Tarpits when `automation_score >= 70` | Immediate tarpit (`allowlist_cidrs` still immune) |
+
+<Steps>
+
+1. **Print the HTML snippet** with the CLI:
+
+   ```bash title="Generate the drop-in <script> and DOM honeypot snippet"
+   haldir emit-bait --format beacon --config /etc/haldir/haldir.toml
+   ```
+
+2. **Add it to your page template** (works in `inline`, `forward_auth` if `/_haldir/b/*` routes to Haldir, or `@haldir/edge`):
+
+   ```html title="Drop-in HTML snippet"
+   <script defer src="/_haldir/b/b.js" data-prefix="/_haldir/b"></script>
+   ```
+
+3. **Verify telemetry in `behavior.kv.gz`:** every verified beacon report sets bits `8..=15` (`BEACON_FLAGS_MASK`) of `fl=` in `behavior.kv.gz` (backward-compatible with `v=1` and `haldir-sentinel-train extract-kv`):
+
+   | Bit | Mask | Flag | Meaning |
+   | :-: | ---: | --- | --- |
+   | `8` | `256` | `FLAG_BEACON_VERIFIED` | Valid server-signed stateless nonce (bound to IP/`/64`, UA, and time bucket) |
+   | `9` | `512` | `FLAG_BEACON_WEBDRIVER` | `navigator.webdriver` or patched descriptor detected |
+   | `10` | `1024` | `FLAG_BEACON_CDP_AUTOMATION` | Playwright / Puppeteer / Selenium / CDP marker detected |
+   | `11` | `2048` | `FLAG_BEACON_HEADLESS_ENV` | Headless browser viewport/UA/languages anomaly |
+   | `12` | `4096` | `FLAG_BEACON_UA_MISMATCH` | HTTP `User-Agent` disagrees with JS `navigator.userAgent` |
+   | `13` | `8192` | `FLAG_BEACON_SYNTHETIC_INPUT` | Untrusted (`isTrusted === false`) or zero-pointer click burst |
+   | `14` | `16384` | `FLAG_BEACON_DOM_CANARY` | Invisible DOM honeypot field was filled or clicked |
+   | `15` | `32768` | `FLAG_BEACON_ANOMALOUS_TIMING` | Zero human input with ultra-fast automated report |
+
+</Steps>
+
+<Aside type="note" title="Strictly passive and replay-resistant">
+`@haldir/beacon` sets no cookies, writes nothing to `localStorage`, performs no fingerprinting, and never fetches external origins. Nonces from `GET /_haldir/b/n` are keyed BLAKE3 tokens bound to the client's canonical IP (or IPv6 `/64`), HTTP `User-Agent`, and a short rolling time window, so forged or cross-IP beacon posts are rejected with `400` without touching the ban table.
+</Aside>
+
+### Build `@haldir/beacon` from source (Bun)
+
+```bash title="Build and verify the 3.48 KB minified bundle with Bun"
+cd packages/haldir-beacon
+bun run build
+bun test
+```
+
+`crates/haldir-core/tests/beacon_core_real.rs` verifies byte-for-byte parity between `packages/haldir-beacon/dist/haldir-beacon.min.js` and the embedded Rust constant served by `haldir-http` and `@haldir/edge`.

@@ -20,6 +20,7 @@ export const DOC_ORDER = [
   'docs/sentinel',
   'docs/parallel-deception',
   'docs/proxies',
+  'docs/edge-and-beacon',
   'docs/waf-sinks',
   'docs/configuration',
   'docs/cli',

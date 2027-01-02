@@ -107,7 +107,7 @@ The web side: listeners, the inline proxy, the maze, hidden bait and TLS. See [R
 | `admin_listen_addr` | string | `"127.0.0.1:9090"` | Restart | Control plane: `/metrics`, `/_haldir/ingest/*`, `/_haldir/admin/*` |
 | `check_listen_addr` | string | unset | Restart | Separate listener for `/_haldir/check*`. Unset, the checks are served on `admin_listen_addr`. Must differ from the other two |
 | `check_unix_socket` | string | unset | Restart | Also serve the checks on a Unix socket. Absolute path, at most 100 bytes, no `..` |
-| `upstream_url` | string | unset | Restart | Your app, for `inline` mode |
+| `upstream_url` | string | unset | Restart | Your app, for single-upstream `inline` mode (optional when `[[http.proxy.routes]]` is set) |
 | `preserve_host` | bool | `false` | Reload | In `inline` mode, pass the visitor's `Host` header to the app |
 | `client_ip_header` | string | unset | Reload | The only header believed for the visitor's address: `"X-Haldir-Client-IP"`, `"X-Forwarded-For"` or `"X-Real-IP"`. Unset, the first one present counts, in that order |
 | `proxy_protocol_v2` | bool | `false` | Restart | Expect a PROXY protocol v2 header on `listen_addr` (HAProxy) |
@@ -151,6 +151,40 @@ The web side: listeners, the inline proxy, the maze, hidden bait and TLS. See [R
 | `blocklist_feed_allowed_cidrs` | CIDR list | `[]` | Reload | Restricts non-loopback requests to `GET`/`HEAD /_haldir/admin/blocklist.txt` to these router/firewall management CIDRs |
 
 </details>
+
+### `[http.beacon]`
+
+Optional passive browser micro-sensor (`@haldir/beacon`, `3.48 KB` minified, zero cookies, zero PII). Off by default. Every key applies on reload. See [Edge WASM & Browser Beacon](../edge-and-beacon/#haldir-beacon).
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | Reload | Serves `<path_prefix>/b.js`, `<path_prefix>/n`, and accepts `POST <path_prefix>/t` |
+| `path_prefix` | string | `"/_haldir/b"` | Reload | Public prefix (`2..=64` safe path chars starting with `/`; cannot collide with `/_haldir/check` or `/_haldir/admin`) |
+| `action` | string | `"tarpit_on_canary"` | Reload | `"observe"` (telemetry only), `"tarpit_on_canary"` (telemetry on automation, tarpit only on invisible DOM honeypot fill), or `"tarpit_on_automation"` (also tarpits when automation score `>= 70`) |
+
+### `[http.proxy]`, `[[http.proxy.routes]]` & `[http.proxy.acme]`
+
+Optional built-in multi-host SNI reverse proxy with health-checked round-robin upstream pools, gzip response compression, and automatic pure-Safe RFC 8555 ACME v2 HTTP-01 TLS. Preserves legacy single `http.upstream_url` and `mode = "forward_auth"` when unset. See [Multi-host proxy & ACME TLS](../proxies/#multi-host-acme).
+
+| Key | Type | Default | Reload | What it does |
+| --- | --- | --- | --- | --- |
+| `http.proxy.compress_responses` | bool | `false` | Reload | Opt-in gzip compression for compressible inline responses when the client sends `Accept-Encoding: gzip` |
+| `http.proxy.health_interval_secs` | integer | `15` | Restart | Interval between active HTTP `GET` upstream health checks (`2..=300` seconds) |
+| `http.proxy.unhealthy_threshold` | integer | `3` | Reload | Consecutive failures before an upstream is marked unhealthy (`1..=20`) |
+| `http.proxy.routes[].host` | string | — | Reload | Exact hostname (`shop.example.com`), single-label wildcard (`*.example.com`), or catch-all (`*`). Max 256 routes; precedence is exact > wildcard > `*` |
+| `http.proxy.routes[].upstreams` | string list | — | Reload | 1 to 32 `http://` or `https://` backend URLs balanced via health-aware round-robin |
+| `http.proxy.routes[].health_path` | string | unset | Reload | Optional active HTTP `GET` health-check path starting with `/` (`<= 128` chars) |
+| `http.proxy.routes[].preserve_host` | bool | unset | Reload | Optional per-route override for `http.preserve_host` |
+| `http.proxy.routes[].tls_cert_path` | string | unset | Reload (paths) / Restart (on or off) | Optional per-route SNI PEM certificate chain (set together with `tls_key_path`) |
+| `http.proxy.routes[].tls_key_path` | string | unset | Reload (paths) / Restart (on or off) | Optional per-route SNI PEM private key (`0600`) |
+| `http.proxy.acme.enabled` | bool | `false` | Restart | Turns automatic RFC 8555 ACME v2 HTTP-01 TLS issuance and renewal on |
+| `http.proxy.acme.directory_url` | string | `"https://acme-v02.api.letsencrypt.org/directory"` | Restart | ACME v2 directory URL (`https://` or `http://` for local Pebble/testing) |
+| `http.proxy.acme.contact_email` | string | unset | Restart | Optional ACME account contact email |
+| `http.proxy.acme.domains` | string list | `[]` | Restart | 1 to 64 non-wildcard ASCII DNS hostnames to issue and hot-swap into the live SNI store |
+| `http.proxy.acme.storage_dir` | string | `"data/acme"` | Restart | Directory for atomic `0600` PEM keys/certs (auto-created and allowlisted RW in Linux Landlock `ABI::V5`) |
+| `http.proxy.acme.http01_listen_addr` | string | unset | Restart | Optional dedicated HTTP-01 challenge listener (e.g. `"0.0.0.0:80"`) |
+| `http.proxy.acme.renew_before_days` | integer | `30` | Restart | Days before expiry to renew (`1..=60`) |
+| `http.proxy.acme.ca_cert_path` | string | unset | Restart | Optional custom root CA PEM for private ACME servers (allowlisted RO in Landlock) |
 
 ## `[waf]`
 
