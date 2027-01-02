@@ -120,6 +120,28 @@ pub(crate) fn emit_inline_frame(
     let _ = handle.try_emit(frame);
 }
 
+/// Emits a verified `@haldir/beacon` frame with browser telemetry bits (`8..=15`) into Sentinel.
+pub(crate) fn maybe_emit_beacon(
+    state: &HttpState,
+    ctx: &RequestContext,
+    path: &str,
+    headers: &HeaderMap,
+    now_ms: u64,
+    beacon_flags: u32,
+) {
+    let Some(handle) = state.sentinel.as_ref() else { return; };
+    let snap = state.snapshot();
+    if !snap.policy.sentinel.enabled || snap.policy.is_allowlisted(ctx.client_ip) {
+        return;
+    }
+    let host = headers.get("host").and_then(|v| v.to_str().ok());
+    let allowed_origin = (!snap.policy.http.allowed_origin.is_empty())
+        .then_some(snap.policy.http.allowed_origin.as_str());
+    let mut frame = build_frame_with_headers(ctx, "POST", path, None, host, allowed_origin, headers, now_ms);
+    frame.flags |= beacon_flags;
+    let _ = handle.try_emit(frame);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_with_headers(
     handle: &SentinelHandle,

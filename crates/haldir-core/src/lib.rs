@@ -2,6 +2,8 @@
 
 pub mod actor;
 mod actor_fp;
+pub mod beacon;
+mod beacon_js;
 pub mod canary;
 pub mod canonical;
 pub mod classifier;
@@ -26,6 +28,11 @@ pub mod waf;
 pub use actor::{
     ActorKey, canonical_ip, canonical_net, compute_http_fingerprint, parse_forwarded_ip,
     resolve_client_ip, resolve_ja4, validate_ja4_trusted,
+};
+pub use beacon::{
+    BEACON_JS_MIN, BEACON_NONCE_WINDOW_MS, BeaconActionMode, BeaconError, BeaconEvaluation,
+    BeaconReport, DEFAULT_BEACON_PATH_PREFIX, MAX_BEACON_PAYLOAD_BYTES, evaluate_beacon_payload,
+    format_beacon_html_snippet, mint_beacon_nonce, verify_beacon_nonce,
 };
 pub use canary::{
     CanaryEngine, CanaryId, CanaryKind, CanaryMatch, DEFAULT_AWS_SCOPE, DEFAULT_HTTP_API_KEY_SCOPE,
@@ -83,7 +90,7 @@ pub use haldir_sentinel_proto::behavior_kv::{
 pub use ja4::{JA4_LEN, parse_tls_client_hello_ja4};
 pub use moment::Moment;
 pub use policy::{
-    BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,
+    BeaconConfig, BlockedAiSink, CanaryConfig, ClassifierConfig, ConfigError, DecoyServicesConfig, MAX_OFFENSE_DECAY_SECS,
     DeploymentMode, EnforceConfig, FirewallBackend, HaldirConfig, HttpConfig, LlmConfig, LogFormat,
     ObservabilityConfig, RouterConfig, SentinelConfig, SentinelMode, SshConfig, StorageConfig,
     TetragonConfig, WafConfig, WafMode,
@@ -91,7 +98,10 @@ pub use policy::{
 pub use proxy_v2::{ProxyV2Error, ProxyV2Parse, parse_proxy_v2_header};
 pub use router::{LlmTier, ReservationId, RouterLimits, RouterState, try_allocate_budget};
 pub use sentinel::{
-    EVENT_FRAME_LEN, ExtractedStaticFeatures, HEARTBEAT_FRAME_LEN, MAX_VERDICT_SKEW_MS,
+    BEACON_FLAGS_MASK, EVENT_FRAME_LEN, ExtractedStaticFeatures, FLAG_BEACON_ANOMALOUS_TIMING,
+    FLAG_BEACON_CDP_AUTOMATION, FLAG_BEACON_DOM_CANARY, FLAG_BEACON_HEADLESS_RENDER,
+    FLAG_BEACON_SYNTHETIC_INPUT, FLAG_BEACON_UA_MISMATCH, FLAG_BEACON_VERIFIED,
+    FLAG_BEACON_WEBDRIVER, HEARTBEAT_FRAME_LEN, MAX_VERDICT_SKEW_MS,
     RawRequestView, SentinelClass, SentinelEventFrame, SentinelHeartbeatFrame,
     SentinelVerdictDecision, SentinelVerdictFrame, TargetScope, VERDICT_FRAME_LEN,
     VerdictTrigger, WireError, apply_response_status_flags, extract_static_features,

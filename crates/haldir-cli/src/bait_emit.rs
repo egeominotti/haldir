@@ -44,11 +44,13 @@ pub enum BaitFormat {
     Rails,
     /// `robots.txt` `Disallow` directive for the node-derived stealth bait prefix.
     Robots,
+    /// Passive `@haldir/beacon` `<script defer>` + ARIA-hidden DOM honeypot snippet.
+    Beacon,
 }
 
 impl BaitFormat {
     /// All supported universal backend formats.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Html,
         Self::Nginx,
         Self::Caddy,
@@ -63,6 +65,7 @@ impl BaitFormat {
         Self::Aspnet,
         Self::Rails,
         Self::Robots,
+        Self::Beacon,
     ];
 }
 
@@ -262,6 +265,7 @@ end\n\
 Disallow: {prefix}/\n"
             )
         }
+        BaitFormat::Beacon => haldir_core::format_beacon_html_snippet(haldir_core::DEFAULT_BEACON_PATH_PREFIX),
     }
 }
 

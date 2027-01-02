@@ -96,6 +96,10 @@ async fn answer_inline(state: &HttpState, peer_ext: Option<Extension<PeerInfo>>,
             serve_tarpit_sink_from_inline(state, &ctx, req, read_body).await
         }
         InlineDecision::Forward => {
+            if let Some(route) = crate::beacon::match_beacon_route(state, req.uri().path()) {
+                let (parts, body) = req.into_parts();
+                return crate::beacon::handle_beacon_request(state, &ctx, route, &parts.method, &parts.uri, &parts.headers, body, haldir_core::BehaviorSurface::Inline).await;
+            }
             let bait = crate::internal_api_bait::maybe_handle_wp_users_decoy(state, &ctx, req.method().as_str(), req.uri(), req.headers())
                 .or_else(|| crate::waf_bridge::maybe_handle_exploit_trap(state, &ctx, req.uri(), req.headers()));
             if let Some(resp) = bait {

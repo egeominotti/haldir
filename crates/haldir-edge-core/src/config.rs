@@ -1,7 +1,8 @@
 use std::net::IpAddr;
 
 use haldir_core::{
-    MazeTemplate, TarpitSinkMode, WafConfig, WafMode, canonical_ip, canonical_net,
+    BeaconActionMode, DEFAULT_BEACON_PATH_PREFIX, MazeTemplate, TarpitSinkMode, WafConfig, WafMode,
+    canonical_ip, canonical_net,
 };
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -47,6 +48,9 @@ pub struct EdgeConfig {
     pub dlp_block: bool,
     pub dlp_max_scan_bytes: usize,
     pub behavior_kv_enabled: bool,
+    pub beacon_enabled: bool,
+    pub beacon_path_prefix: String,
+    pub beacon_action: BeaconActionMode,
 }
 
 impl Default for EdgeConfig {
@@ -75,6 +79,9 @@ impl Default for EdgeConfig {
             dlp_block: true,
             dlp_max_scan_bytes: DEFAULT_EDGE_DLP_MAX_BYTES,
             behavior_kv_enabled: false,
+            beacon_enabled: false,
+            beacon_path_prefix: DEFAULT_BEACON_PATH_PREFIX.to_owned(),
+            beacon_action: BeaconActionMode::TarpitOnCanary,
         }
     }
 }

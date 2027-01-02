@@ -101,7 +101,7 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
     request.headers.forEach((value, key) => headers.push([key, value]));
     let body: string | null = null;
     if (
-      options.config.wafEnabled !== false &&
+      (options.config.wafEnabled !== false || options.config.beaconEnabled) &&
       request.body &&
       !["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase())
     ) {
@@ -168,10 +168,11 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
     ctx?: EdgeExecutionContext,
   ): Promise<EdgeInspectAndRenderResult> => {
     const { decision, reqJson, nowMs } = await evaluateRequest(request, fallbackClientIp, ctx);
-    if (decision.decision === "bad_request" || decision.decision === "block") {
+    if (decision.decision === "respond" || decision.decision === "bad_request" || decision.decision === "block") {
+      const noBodyStatus = decision.status === 204 || decision.status === 205 || decision.status === 304;
       return {
         decision,
-        response: new Response(decision.body ?? "", {
+        response: new Response(noBodyStatus ? null : (decision.body ?? ""), {
           status: decision.status,
           headers: decision.headers,
         }),

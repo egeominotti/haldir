@@ -5,6 +5,7 @@
 //! Keeps 100% of `@haldir/edge` business logic inside the Rust workspace under
 //! `unsafe_code = "forbid"` so `crates/haldir-wasm` remains a minimal FFI bridge.
 
+mod beacon;
 mod behavior;
 mod config;
 mod dlp;

@@ -1,0 +1,17 @@
+{
+  "name": "@haldir/beacon",
+  "version": "0.3.30",
+  "description": "Passive, zero-PII, ~2 KB browser automation & DOM-canary micro-sensor for Haldir and @haldir/edge",
+  "type": "module",
+  "license": "Apache-2.0",
+  "main": "./dist/haldir-beacon.min.js",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun build src/beacon.ts --outfile dist/haldir-beacon.min.js --target browser --minify",
+    "test": "bun test test/beacon_real.test.mjs"
+  },
+  "dependencies": {}
+}

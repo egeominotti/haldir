@@ -149,6 +149,9 @@ async fn handle_standalone_fallback(
     };
 
     if normalize_path_cow(uri.path()).is_err() { return refuse(StatusCode::BAD_REQUEST, "invalid path"); }
+    if let Some(route) = crate::beacon::match_beacon_route(&state, uri.path()) {
+        return crate::beacon::handle_beacon_request(&state, &ctx, route, &method, &uri, &headers, body, haldir_core::BehaviorSurface::Check).await;
+    }
 
     if let Some(resp) = maybe_handle_wp_users_decoy(&state, &ctx, method.as_str(), &uri, &headers) {
         return resp;

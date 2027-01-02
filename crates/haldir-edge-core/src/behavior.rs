@@ -54,6 +54,9 @@ pub(crate) fn maybe_encode_behavior_kv(
         extracted.canonical_flags |= bits;
         extracted.static_features[23] = (extracted.canonical_flags as i32).clamp(-4096, 4096) as i16;
     }
+    if out.beacon_flags != 0 {
+        extracted.canonical_flags |= out.beacon_flags;
+    }
     let bait_injected = matches!(reaction, BehaviorReaction::AllowBait);
     let record = BehaviorKvRecord {
         ts_ms: now_ms,
@@ -96,6 +99,13 @@ fn map_reaction(out: &EdgeInspectOutput) -> BehaviorReaction {
         EdgeDecision::Allow => {
             if out.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("link")) {
                 BehaviorReaction::AllowBait
+            } else {
+                BehaviorReaction::Allow
+            }
+        }
+        EdgeDecision::Respond => {
+            if out.ban_action.is_some() {
+                BehaviorReaction::Tarpit
             } else {
                 BehaviorReaction::Allow
             }

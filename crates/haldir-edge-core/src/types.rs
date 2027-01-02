@@ -21,6 +21,7 @@ pub struct EdgeRequest {
 #[serde(rename_all = "snake_case")]
 pub enum EdgeDecision {
     Allow,
+    Respond,
     Tarpit,
     Block,
     BadRequest,
@@ -44,6 +45,8 @@ pub struct EdgeInspectOutput {
     pub reason: String,
     pub ban_action: Option<EdgeBanAction>,
     pub behavior_kv_line: Option<String>,
+    #[serde(skip)]
+    pub(crate) beacon_flags: u32,
 }
 
 impl EdgeInspectOutput {
@@ -56,6 +59,25 @@ impl EdgeInspectOutput {
             reason: reason.to_owned(),
             ban_action: None,
             behavior_kv_line: None,
+            beacon_flags: 0,
+        }
+    }
+
+    pub(crate) fn respond(
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Option<String>,
+        reason: &str,
+    ) -> Self {
+        Self {
+            decision: EdgeDecision::Respond,
+            status,
+            headers,
+            body,
+            reason: reason.to_owned(),
+            ban_action: None,
+            behavior_kv_line: None,
+            beacon_flags: 0,
         }
     }
 }

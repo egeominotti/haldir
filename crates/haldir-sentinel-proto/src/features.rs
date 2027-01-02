@@ -31,6 +31,24 @@ pub const FLAG_STATUS_404: u32 = 1 << 6;
 pub const FLAG_STATUS_AUTH_ERR: u32 = 1 << 7;
 /// Bitmask covering all post-response HTTP status flags (`bits 5..=7`).
 pub const STATUS_FLAGS_MASK: u32 = FLAG_STATUS_4XX | FLAG_STATUS_404 | FLAG_STATUS_AUTH_ERR;
+/// Verified BLAKE3-signed `@haldir/beacon` browser telemetry received (`bit 8`).
+pub const FLAG_BEACON_VERIFIED: u32 = 1 << 8;
+/// Browser reported `navigator.webdriver === true` or non-native getter override (`bit 9`).
+pub const FLAG_BEACON_WEBDRIVER: u32 = 1 << 9;
+/// Playwright / Puppeteer / Selenium / CDP global artifacts detected in DOM (`bit 10`).
+pub const FLAG_BEACON_CDP_AUTOMATION: u32 = 1 << 10;
+/// Headless viewport, empty `navigator.languages`, or HeadlessChrome marker (`bit 11`).
+pub const FLAG_BEACON_HEADLESS_RENDER: u32 = 1 << 11;
+/// JS `navigator.userAgent` diverged from HTTP `User-Agent` header (`bit 12`).
+pub const FLAG_BEACON_UA_MISMATCH: u32 = 1 << 12;
+/// Untrusted (`isTrusted == false`) or zero-pointer synthetic click burst (`bit 13`).
+pub const FLAG_BEACON_SYNTHETIC_INPUT: u32 = 1 << 13;
+/// Invisible ARIA-hidden DOM honeypot field interacted with (`bit 14`, hard signal).
+pub const FLAG_BEACON_DOM_CANARY: u32 = 1 << 14;
+/// Impossibly fast sub-20ms submission with zero human interactions (`bit 15`).
+pub const FLAG_BEACON_ANOMALOUS_TIMING: u32 = 1 << 15;
+/// Bitmask covering all `@haldir/beacon` browser telemetry flags (`bits 8..=15`).
+pub const BEACON_FLAGS_MASK: u32 = 0xff << 8;
 
 /// Maps an HTTP status code to its zero-PII post-response status flag bits.
 pub const fn status_flags_for_http_code(status: u16) -> u32 {

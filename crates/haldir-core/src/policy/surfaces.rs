@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::actor::canonical_net;
 use crate::tarpit::{MazeTemplate, TarpitSinkMode};
 
-use super::ConfigError;
+use super::{BeaconConfig, ConfigError};
 use super::surfaces_validate::{
     addrs_conflict, validate_blocklist_feed_token_env, validate_tls_pair,
     validate_unix_socket_path, validate_upstream_header_timeout,
@@ -66,6 +66,7 @@ pub struct HttpConfig {
     pub blocklist_feed_token_env: Option<String>,
     #[serde(deserialize_with = "canonical_nets")]
     pub blocklist_feed_allowed_cidrs: Vec<IpNet>,
+    pub beacon: BeaconConfig,
 }
 
 impl Default for HttpConfig {
@@ -112,6 +113,7 @@ impl Default for HttpConfig {
             enable_websocket: true,
             blocklist_feed_token_env: None,
             blocklist_feed_allowed_cidrs: Vec::new(),
+            beacon: BeaconConfig::default(),
         }
     }
 }
@@ -292,6 +294,7 @@ impl HttpConfig {
             });
         }
         validate_blocklist_feed_token_env(self.blocklist_feed_token_env.as_deref())?;
+        self.beacon.validate()?;
         Ok(())
     }
 }

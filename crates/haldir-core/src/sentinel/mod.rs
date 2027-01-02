@@ -6,7 +6,10 @@ mod verdict;
 
 pub use haldir_sentinel_proto::{arch, features, hmdl_format, window_ring, wire};
 pub use haldir_sentinel_proto::features::{
-    ExtractedStaticFeatures, FLAG_HAS_QUERY, FLAG_MISSING_UA, FLAG_NON_GET_METHOD,
+    BEACON_FLAGS_MASK, ExtractedStaticFeatures, FLAG_BEACON_ANOMALOUS_TIMING,
+    FLAG_BEACON_CDP_AUTOMATION, FLAG_BEACON_DOM_CANARY, FLAG_BEACON_HEADLESS_RENDER,
+    FLAG_BEACON_SYNTHETIC_INPUT, FLAG_BEACON_UA_MISMATCH, FLAG_BEACON_VERIFIED,
+    FLAG_BEACON_WEBDRIVER, FLAG_HAS_QUERY, FLAG_MISSING_UA, FLAG_NON_GET_METHOD,
     FLAG_PATH_INVALID, FLAG_STATUS_4XX, FLAG_STATUS_404, FLAG_STATUS_AUTH_ERR,
     FLAG_UA_COHERENCE_MISMATCH, RawRequestView, STATUS_FLAGS_MASK, apply_response_status_flags,
     extract_static_features, status_flags_for_http_code,

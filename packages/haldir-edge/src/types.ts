@@ -2,6 +2,7 @@ export type WafMode = "detect" | "tarpit" | "block";
 export type MazeTemplate = "enterprise" | "admin" | "openapi" | "graphql" | "wordpress";
 export type TarpitSinkMode = "off" | "stealth" | "tetris" | "adaptive";
 export type BanVerdict = "tarpit" | "drop";
+export type BeaconActionMode = "observe" | "tarpit_on_canary" | "tarpit_on_automation";
 
 export interface HaldirEdgeConfig {
   nodeSecretHex: string;
@@ -27,6 +28,9 @@ export interface HaldirEdgeConfig {
   dlpBlock?: boolean;
   dlpMaxScanBytes?: number;
   behaviorKvEnabled?: boolean;
+  beaconEnabled?: boolean;
+  beaconPathPrefix?: string;
+  beaconAction?: BeaconActionMode;
 }
 
 export interface EdgeBanAction {
@@ -36,7 +40,7 @@ export interface EdgeBanAction {
 }
 
 export interface EdgeInspectResult {
-  decision: "allow" | "tarpit" | "block" | "bad_request";
+  decision: "allow" | "respond" | "tarpit" | "block" | "bad_request";
   status: number;
   headers: Array<[string, string]>;
   body: string | null;

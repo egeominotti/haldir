@@ -9,6 +9,7 @@ use haldir_core::{
 };
 
 use crate::EdgeEngine;
+use crate::beacon::maybe_handle_edge_beacon;
 use crate::types::{EdgeBanAction, EdgeDecision, EdgeInspectOutput, EdgeRequest, split_uri};
 use crate::waf_eval::evaluate_waf;
 use crate::wp_decoy::{render_wp_decoy_reply, wp_users_target};
@@ -38,10 +39,15 @@ pub(crate) fn evaluate_edge_request(
                 reason: "invalid_path_null_byte".to_owned(),
                 ban_action: None,
                 behavior_kv_line: None,
+                beacon_flags: 0,
             };
         }
         Err(_) => (Cow::Borrowed("/"), true),
     };
+
+    if let Some(beacon_out) = maybe_handle_edge_beacon(engine, client_ip, req, canonical.as_ref(), now_ms) {
+        return beacon_out;
+    }
 
     if client_ip.is_some_and(|ip| engine.cfg.is_allowlisted(ip)) {
         return EdgeInspectOutput::fail_open("allowlisted");
@@ -59,6 +65,7 @@ pub(crate) fn evaluate_edge_request(
                 reason: "banned_drop".to_owned(),
                 ban_action: None,
                 behavior_kv_line: None,
+                beacon_flags: 0,
             };
         }
         if banned.eq_ignore_ascii_case("tarpit") {
@@ -70,6 +77,7 @@ pub(crate) fn evaluate_edge_request(
                 reason: "banned_tarpit".to_owned(),
                 ban_action: None,
                 behavior_kv_line: None,
+                beacon_flags: 0,
             };
         }
     }
@@ -111,6 +119,7 @@ pub(crate) fn evaluate_edge_request(
             reason: reply.reason.to_owned(),
             ban_action: None,
             behavior_kv_line: None,
+            beacon_flags: 0,
         };
     }
 
@@ -192,6 +201,7 @@ pub(crate) fn evaluate_edge_request(
         reason: "clean".to_owned(),
         ban_action: None,
         behavior_kv_line: None,
+        beacon_flags: 0,
     }
 }
 
@@ -220,6 +230,7 @@ fn contain_or_shadow(
             ttl_secs: engine.cfg.raw.ban_ttl_secs,
         }),
         behavior_kv_line: None,
+        beacon_flags: 0,
     }
 }
 

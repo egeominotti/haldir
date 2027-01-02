@@ -193,6 +193,23 @@ pub(crate) fn maybe_emit_sentinel_verdict(
     let _ = handle.try_emit(ev, 10_000);
 }
 
+/// Emits a verified `@haldir/beacon` telemetry turn into `behavior.kv.gz` with bits `8..=15` set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_emit_beacon(
+    state: &HttpState, ctx: &RequestContext, surface: BehaviorSurface, path: &str,
+    headers: &HeaderMap, now_ms: u64, beacon_flags: u32, reaction: BehaviorReaction,
+    reason: &'static str,
+) {
+    let Some(handle) = state.behavior_log.as_ref() else { return; };
+    let snap = state.snapshot();
+    let mut ev = build_event_from_headers(
+        &snap, ctx, surface, "POST", path, None, headers, now_ms,
+        SinkSubmissionKind::None, reaction, Cow::Borrowed(reason), false, None, Some(204),
+    );
+    ev.flags |= beacon_flags;
+    let _ = handle.try_emit(ev, 10_000);
+}
+
 /// Emits a banned `/_haldir/check` decision without duplicating proxy URI resolution at the call site.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_emit_check_banned(

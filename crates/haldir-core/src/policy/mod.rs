@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::actor::{canonical_ip, canonical_net};
 
+mod beacon;
 mod decoy;
 mod detection;
 mod enforce;
@@ -18,6 +19,7 @@ mod surfaces;
 mod surfaces_validate;
 mod waf;
 
+pub use beacon::BeaconConfig;
 pub use decoy::DecoyServicesConfig;
 pub use detection::{CanaryConfig, ClassifierConfig, MAX_OFFENSE_DECAY_SECS, TetragonConfig};
 pub use enforce::{EnforceConfig, MAX_PEER_URLS};
@@ -266,10 +268,7 @@ impl HaldirConfig {
     /// Validates all invariants and numeric bounds across configuration sections.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.inline_decision_timeout_ms == 0 {
-            return Err(ConfigError::InvalidValue {
-                field: "inline_decision_timeout_ms",
-                reason: "must be > 0",
-            });
+            return Err(ConfigError::InvalidValue { field: "inline_decision_timeout_ms", reason: "must be > 0" });
         }
         self.http.validate()?;
         self.ssh.validate()?;
@@ -284,16 +283,10 @@ impl HaldirConfig {
         self.decoy_services.validate()?;
         self.sentinel.validate()?;
         if self.http.peer_listen_addr.is_some() && self.enforce.peer_secret_env.is_none() {
-            return Err(ConfigError::InvalidValue {
-                field: "enforce.peer_secret_env",
-                reason: "must be set when http.peer_listen_addr is configured",
-            });
+            return Err(ConfigError::InvalidValue { field: "enforce.peer_secret_env", reason: "must be set when http.peer_listen_addr is configured" });
         }
         if self.http.peer_tls_cert_path.is_some() && self.http.peer_listen_addr.is_none() {
-            return Err(ConfigError::InvalidValue {
-                field: "http.peer_tls_cert_path",
-                reason: "requires http.peer_listen_addr to be set",
-            });
+            return Err(ConfigError::InvalidValue { field: "http.peer_tls_cert_path", reason: "requires http.peer_listen_addr to be set" });
         }
         Ok(())
     }

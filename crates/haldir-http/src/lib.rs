@@ -14,6 +14,7 @@ mod audit_log;
 mod bait_cache;
 #[cfg(test)]
 mod balance_tests;
+mod beacon;
 mod behavior_hook;
 pub mod behavior_log;
 mod behavior_open;
