@@ -59,6 +59,15 @@ impl EdgeInspectOutput {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub sink_stage: Option<String>,
+}
+
 pub(crate) fn split_uri(uri: &str) -> (&str, Option<&str>) {
     let before_hash = uri.split('#').next().unwrap_or(uri);
     match before_hash.split_once('?') {
