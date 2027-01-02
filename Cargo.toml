@@ -19,6 +19,7 @@ members = [
 ]
 exclude = [
     "crates/haldir-ebpf",
+    "crates/haldir-wasm",
     "fuzz",
 ]
 

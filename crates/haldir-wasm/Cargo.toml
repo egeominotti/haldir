@@ -1,0 +1,21 @@
+[package]
+name = "haldir-wasm"
+version = "0.3.29"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+haldir-edge-core = { path = "../haldir-edge-core" }
+wasm-bindgen = "=0.2.100"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
