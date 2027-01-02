@@ -2,6 +2,7 @@
 /crates/haldir-wasm/target/
 packages/haldir-edge/node_modules/
 packages/haldir-edge/dist/
+packages/haldir-edge/wasm/
 .cache/
 *.db-wal
 *.db-shm

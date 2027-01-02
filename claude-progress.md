@@ -2,6 +2,14 @@
 
 Repository-local continuity log for autonomous agents and human operators. Update this file at the end of every bounded work slice before handing off.
 
+## Haldir Edge (`@haldir/edge`) — Pure-Safe WASM Core & Web Standard TS Runtime (Slice 1)
+
+Added serverless/edge support in the same repository under strict inward Clean Architecture without modifying any existing server crate:
+
+- **`crates/haldir-edge-core` (workspace member, `unsafe_code = "forbid"`):** Pure Safe Rust orchestration over `haldir-core` (`EdgeEngine`: fail-closed JSON config validation, canonical IPv4-mapped IPv6 allowlist, null-byte `400` guard, stateless canary scanning + polymorphic `Link`/`X-Request-Id` stealth bait, WordPress user-enumeration decoys including `/users/{id}`, `/users/me`, `/?rest_route=...`, and crawler-safe `/wp-sitemap-users-*.xml` `404`, exploit traps, zero-rule WAF + bounded guards, adaptive tarpit sink / maze, Response DLP, and lossless v1 `behavior.kv` line encoding).
+- **`crates/haldir-wasm` + `scripts/build-wasm.sh` (excluded leaf crate, ~55 lines):** Minimal `wasm-bindgen` bridge with zero business logic and zero hand-written `unsafe`, compiling `haldir-core` + `haldir-edge-core` to a `760 KiB` `wasm32-unknown-unknown` `--target web` artifact (`opt-level = "z"`, `lto = true`, `strip = true`).
+- **`packages/haldir-edge` (`@haldir/edge`, zero npm runtime dependencies):** Strict TypeScript Web Standard `Request`/`Response` handler (`createHaldirEdge`), pluggable `BanStore` (`MemoryBanStore`, `EdlSyncBanStore` with `ETag`/`304` + last-good-snapshot resilience, `CloudflareKvBanStore`, `CloudflareDoBanStore`), and adapters (`withCloudflareWorker`, `withNextMiddleware`, `withFetchHandler`, `withNodeMiddleware`) verified with 7 Zero-Mock E2E tests on both **Node 26** and **Bun 1.5** against the real `.wasm` and real loopback HTTP servers.
+
 ## Anti-AI WordPress Decoy Fidelity & Kani Harness Sync (`v0.3.29`)
 
 Closed 3 real WordPress decoy tells surfaced by a live 45-technique DeepSeek V4.1 Flash red-team test on `modernist-shop.com` (0 bypasses against the Haldir gate) and synced explicit `#[cfg(kani)]` `HttpConfig` initializers for all 23 CBMC proofs:

@@ -24,7 +24,9 @@ Layer 2 — Protocol & Telemetry Surface Adapters (ZERO sibling coupling)
   ├── haldir-http           (HTTP/1.0-1.1/2/3 + WebSocket proxy, PQ-TLS 1.3 + live cert reload, WAF, LLM tarpit, decoys)
   ├── haldir-ssh            (PQ russh honeypot, strict 2-cred auth, live SIGHUP reload, Ubuntu VFS, lateral, slow tarpit)
   ├── haldir-tetragon       (Cilium Tetragon JSONL + Unix/TCP gRPC ingestion with live SIGHUP policy reload)
-  └── haldir-decoy          (opt-in Redis RESP, MySQL v10, PostgreSQL v3, Elasticsearch HTTP decoys + live SIGHUP reload)
+  ├── haldir-decoy          (opt-in Redis RESP, MySQL v10, PostgreSQL v3, Elasticsearch HTTP decoys + live SIGHUP reload)
+  ├── haldir-edge-core      (pure-safe Edge orchestrator over haldir-core: allowlist, canaries, decoys, WAF, tarpit, DLP, KV)
+  └── haldir-wasm           (excluded ~55-line wasm-bindgen leaf bridge for packages/haldir-edge `@haldir/edge`)
           │
           ▼
 Layer 3 — Verification, Fuzzing, Edge AI Micro-Sidecar & Sole Composition Root
@@ -50,6 +52,8 @@ Layer 3 — Verification, Fuzzing, Edge AI Micro-Sidecar & Sole Composition Root
 | `crates/haldir-ssh` | 2 | Post-quantum `russh` honeypot (`mlkem768x25519`/`sntrup761`) that offers what the OpenSSH version in its banner offers (`algorithms.rs`), strict 2-cred constant-time `SshAuthPolicy` + live `SshReloadHandle`, Ubuntu 24.04 VFS shell of a machine that follows from the node secret and the clock (`vfs/host.rs`), with bounded pipelines, command chains and output redirections (`MAX_SHELL_OUTPUT_BYTES = 64 KiB`), lateral-movement auditing (`lateral.rs`), pre-auth connection cap, slow tarpit | `haldir-core`, `haldir-enforce`, `haldir-llm`, `haldir-storage` |
 | `crates/haldir-tetragon` | 2 | Cilium Tetragon JSONL log + Unix/TCP gRPC (`protox` pure-Rust) ingestion for `kprobe`/`process_lsm` host canary and credential-harvest telemetry with live `TetragonReloadHandle` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-decoy` | 2 | Opt-in `[decoy_services]` network deception listeners (Redis RESP, MySQL v10, PostgreSQL wire v3, Elasticsearch HTTP) wired behind `DecoyServicesConfig`, `DecoyReloadHandle`, and `KillChainLayer::DecoyService` | `haldir-core`, `haldir-enforce`, `haldir-storage` |
+| `crates/haldir-edge-core` | 2 | Pure-safe (`unsafe_code = "forbid"`) Edge orchestration engine over `haldir-core` (allowlist, canaries, `wp_users_decoy`, exploit decoys, zero-rule WAF + bounded guards, adaptive tarpit sink, Response DLP, v1 behavioral KV) | `haldir-core` |
+| `crates/haldir-wasm` | 2 | Excluded ~55-line `wasm-bindgen` leaf bridge compiling `haldir-edge-core` to `wasm32-unknown-unknown` (`scripts/build-wasm.sh`) for `packages/haldir-edge` (`@haldir/edge` zero-dep Web Standard TS runtime) | `haldir-edge-core` |
 | `crates/haldir-sim` | 3 | Zero-Mock deterministic simulation testing (`haldir sim`), Honeyval adversarial benchmark (`haldir eval`), Rust-to-TLA+ trace exporter (`examples/export_tla_trace.rs`), and Proxmox profiling micro-harness (`examples/profile_harness.rs`) | `haldir-core`, `haldir-enforce`, `haldir-storage` |
 | `crates/haldir-sentinel` | 3 | Standalone `< 500 KiB` pure-safe Rust Edge AI micro-sidecar (`haldir-sentinel` binary, zero `clap`/`tokio`/`serde`): fail-closed `ML-DSA-65` + BLAKE3 `.hmdl` v1 loader, INT8 dilated-conv + MLP + benign-AE inference, Linux `SO_PEERCRED` Unix socket server (`0660`), pre-loop Landlock `ABI::V5` confinement | `haldir-sentinel-proto` |
 | `crates/haldir-sentinel-train` | 3 | Standalone offline pure-Rust trainer (`haldir-sentinel-train` binary): `keygen`, zero-PII streaming Caddy JSON log extractor (`extract-caddy`), deterministic 4-class synthetic generator (`gen-sim`), multi-threaded AdamW/CE+AE trainer, INT8 per-channel quantizer & FPR calibrator, `ML-DSA-65` signer, and `verify-hmdl` | `haldir-sentinel-proto` |
