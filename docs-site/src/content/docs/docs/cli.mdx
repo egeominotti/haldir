@@ -65,6 +65,7 @@ A daemon that already has a database or `haldir-node.key` at that path below its
 | `haldir unban` / `haldir bans unban` | Lifts a ban on an IP or network everywhere: in the daemon, the database and every firewall or service | `<ip-or-cidr>`, `--cluster`, `--config <path>`, `--json` |
 | `haldir bans dead-letters` | Shows bans that could not be delivered to a firewall or service after all retries (`dead_letter`) | `--config <path>`, `--limit 50`, `--json` |
 | `haldir bans requeue-dead-letters` | Retries those undelivered bans now (`dead_letter` back to `pending`) | `--config <path>` |
+| `haldir bans hard-benign` | Exports zero-PII `ip=<12-hex>` hashes of operator-unbanned addresses for closed-loop Sentinel negative mining | `--config <path>`, `--limit 5000` |
 
 <details>
 <summary>Details: how bans are listed, added and lifted</summary>

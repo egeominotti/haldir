@@ -5,6 +5,24 @@ All notable changes to Haldir will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.27] - 2027-01-02
+
+Refined the compressed Action|Reaction behavioral KV pipeline based on live 7-server production telemetry: exact 1:1 `waf_detect` row emission, ~2× tighter background gzip batching, zero-PII operator hard-negative mining (`haldir bans hard-benign` + `extract-kv --hard-benign-file`), and a per-node domain-balanced fleet pull script.
+
+### Added
+
+- **Zero-PII hard-negative mining from operator unbans (`crates/haldir-cli/src/ops_hard_benign.rs`, `crates/haldir-sentinel-train/src/kv_overrides.rs`):**
+  - Added `haldir bans hard-benign [--config <path>] [--limit 5000]` exporting deduplicated `ip=<12-hex>` BLAKE3 hashes keyed with `haldir-node.key` from SQLite WAL `cidr_unbans` without ever emitting raw client IPs.
+  - Added `--hard-benign-sid`, `--hard-benign-ip`, and `--hard-benign-file` to `haldir-sentinel-train extract-kv` so operator-unbanned sessions are promoted directly into `benign.hds` (`session_label = "hard_benign"`) and excluded from `attacks.hds`.
+- **Fleet behavioral KV pull & balanced dataset builder (`scripts/pull-behavior-kv.sh`):**
+  - Pulls rotated + active `.kv.gz*` files (oldest first) and `haldir bans hard-benign` hashes from a fleet (`--node`, `--fleet`, or `--local-node`), applies per-node `--max-windows` caps to prevent high-volume domain skew, writes per-node `.hds` + `ar_embeddings.jsonl.gz` datasets, and generates `REPORT.md` with a ready-to-run `haldir-sentinel-train train` command.
+
+### Changed
+
+- **Exact 1:1 `waf_detect` KV emission & tighter background `.kv.gz` compression (`crates/haldir-http/src/{zero_rule_waf.rs,auth_check.rs,inline_proxy.rs,behavior_log.rs,behavior_writer.rs}`):**
+  - Eliminated duplicate `rx=allow` follow-up rows on the same request when `WafMode::Detect` fires on `/_haldir/check` or `inline`, preserving strict 1 HTTP request -> 1 Action|Reaction KV row parity.
+  - Tuned background `haldir-bkv` periodic flush from `2s` to `10s` and switched `flate2` compression from `fast` (level 1) to `default` (level 6) strictly off the HTTP hot path for ~2× tighter multi-member `.kv.gz` storage on production nodes.
+
 ## [0.3.26] - 2027-01-02
 
 Added proxy-agnostic, zero-PII compressed Action|Reaction behavioral KV logging (`[observability] behavior_kv_*`) and the closed-loop `haldir-sentinel-train extract-kv` pipeline for direct Sentinel `.hds` retraining and normalized `32+16` behavioral embedding export.

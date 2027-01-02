@@ -49,11 +49,7 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
         BansAction::List { config, json } => {
             let (config, cfg) = load_located_config(config.as_deref())?;
             let out = list_bans_cmd(&config, &cfg).await?;
-            if json {
-                print_json(&out)?;
-            } else {
-                print_text(&format_bans_table(&out))?;
-            }
+            if json { print_json(&out)?; } else { print_text(&format_bans_table(&out))?; }
             Ok(())
         }
         BansAction::Unban { target, config, cluster, json } => {
@@ -63,27 +59,26 @@ pub async fn dispatch_bans(action: BansAction) -> Result<(), CliError> {
             let (config, cfg) = load_located_config(config.as_deref())?;
             let out = ban_cidr_cmd(&config, &cfg, cidr, ttl_secs)?;
             if let Some(notice) = allowlisted_inside_notice(&cfg, cidr) { eprintln!("warning: {notice}"); }
-            if json {
-                print_json(&out)?;
-            } else {
-                print_text(&format!("enqueued CIDR ban {} (ttl={ttl_secs}s)\n", out.target))?;
-            }
+            if json { print_json(&out)?; } else { print_text(&format!("enqueued CIDR ban {} (ttl={ttl_secs}s)\n", out.target))?; }
             Ok(())
         }
         BansAction::DeadLetters { config, limit, json } => {
             let (config, cfg) = load_located_config(config.as_deref())?;
             let rows = list_dead_letters_cmd(&config, &cfg, limit)?;
-            if json {
-                print_json(&rows)?;
-            } else {
-                print_text(&format_dead_letters_table(&rows))?;
-            }
+            if json { print_json(&rows)?; } else { print_text(&format_dead_letters_table(&rows))?; }
             Ok(())
         }
         BansAction::RequeueDeadLetters { config } => {
             let (config, cfg) = load_located_config(config.as_deref())?;
             let out = requeue_dead_letters_cmd(&config, &cfg)?;
             print_text(&format!("requeued {} dead-letter outbox row(s)\n", out.requeued))
+        }
+        BansAction::HardBenign { config, limit } => {
+            let (config, cfg) = load_located_config(config.as_deref())?;
+            let lines = crate::ops_hard_benign::export_hard_benign_cmd(&config, &cfg, limit)?;
+            let mut text = String::new();
+            for line in lines { let _ = writeln!(text, "{line}"); }
+            print_text(&text)
         }
     }
 }

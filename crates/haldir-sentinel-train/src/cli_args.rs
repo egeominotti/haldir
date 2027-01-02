@@ -93,6 +93,15 @@ pub enum Command {
         min_events: usize,
         #[arg(long)]
         max_windows: Option<usize>,
+        /// Promote pseudonymous session ID (`16-hex`) into benign training set (repeatable).
+        #[arg(long = "hard-benign-sid")]
+        hard_benign_sids: Vec<String>,
+        /// Promote pseudonymous IP hash (`12-hex`, from `haldir bans hard-benign`) into benign set.
+        #[arg(long = "hard-benign-ip")]
+        hard_benign_ips: Vec<String>,
+        /// Newline-delimited file of `sid=<hex>` / `ip=<hex>` hard-benign overrides (repeatable).
+        #[arg(long = "hard-benign-file")]
+        hard_benign_files: Vec<PathBuf>,
     },
     /// Generate deterministic synthetic behavioral windows across all 4 classes.
     GenSim {

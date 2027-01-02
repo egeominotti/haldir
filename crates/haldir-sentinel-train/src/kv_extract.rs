@@ -18,19 +18,21 @@ use crate::caddy_parse::classify_attack_window;
 use crate::dataset::{DatasetSample, write_hds};
 use crate::error::TrainError;
 use crate::kv_export::EmbeddingWriter;
+use crate::kv_overrides::HardBenignOverrides;
 
 const MAX_ACTIVE_SESSIONS: usize = 65_536;
 const MAX_TURNS_PER_SESSION: usize = 256;
 const FULL_WINDOW_EMIT_STRIDE: u64 = 16;
 
 /// Output and filtering options for [`extract_behavior_kv`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct KvExtractOptions {
     pub min_events: usize,
     pub max_windows: Option<usize>,
     pub out_benign: Option<PathBuf>,
     pub out_attacks: Option<PathBuf>,
     pub out_embeddings: Option<PathBuf>,
+    pub hard_benign: HardBenignOverrides,
 }
 
 /// Extraction counters returned by [`extract_behavior_kv`].
@@ -40,6 +42,7 @@ pub struct KvExtractStats {
     pub parse_errors: usize,
     pub sessions_seen: usize,
     pub benign_windows: usize,
+    pub hard_benign_windows: usize,
     pub attack_windows: usize,
     pub embedding_rows: usize,
 }
@@ -70,12 +73,17 @@ impl ExtractAcc {
                 full_ring.push(&rec.to_sentinel_event_frame());
             }
         }
-        let attack_class = infer_attack_class(turns, &full_ring);
-        let clean_benign = attack_class.is_none() && is_strictly_benign_session(turns);
-        let label_str = match attack_class {
-            Some(cls) => format!("attack:{}", cls.as_str()),
-            None if clean_benign => "benign".to_owned(),
-            None => "ambiguous".to_owned(),
+        let is_hard_benign = self.opts.hard_benign.matches(sid, turns);
+        let attack_class = if is_hard_benign { None } else { infer_attack_class(turns, &full_ring) };
+        let clean_benign = is_hard_benign || (attack_class.is_none() && is_strictly_benign_session(turns));
+        let label_str = if is_hard_benign {
+            "hard_benign".to_owned()
+        } else {
+            match attack_class {
+                Some(cls) => format!("attack:{}", cls.as_str()),
+                None if clean_benign => "benign".to_owned(),
+                None => "ambiguous".to_owned(),
+            }
         };
 
         let mut ring = RingWindow::new();
@@ -96,47 +104,32 @@ impl ExtractAcc {
             }
             let total = ring.total_events();
             if total >= WINDOW_LEN as u64 && (total - last_emitted) >= FULL_WINDOW_EMIT_STRIDE {
-                self.maybe_push_window(sid, &seq_buf, &sum_buf, win_len, attack_class, clean_benign);
+                self.maybe_push_window(sid, &seq_buf, &sum_buf, win_len, attack_class, clean_benign, is_hard_benign);
                 last_emitted = total;
             }
         }
         if ring.total_events() > last_emitted && ring.len() >= self.opts.min_events {
             let win_len = ring.materialize_into(&mut seq_buf, &mut sum_buf);
-            self.maybe_push_window(sid, &seq_buf, &sum_buf, win_len, attack_class, clean_benign);
+            self.maybe_push_window(sid, &seq_buf, &sum_buf, win_len, attack_class, clean_benign, is_hard_benign);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn maybe_push_window(
-        &mut self,
-        sid: u64,
-        seq_buf: &[[i16; EVENT_FEATURES]; WINDOW_LEN],
-        sum_buf: &[f32; SUMMARY_FEATURES],
-        win_len: usize,
-        attack_class: Option<SentinelClass>,
-        clean_benign: bool,
+        &mut self, sid: u64, seq_buf: &[[i16; EVENT_FEATURES]; WINDOW_LEN],
+        sum_buf: &[f32; SUMMARY_FEATURES], win_len: usize, attack_class: Option<SentinelClass>,
+        clean_benign: bool, is_hard_benign: bool,
     ) {
-        if win_len < self.opts.min_events || sum_buf.iter().any(|v| !v.is_finite()) {
-            return;
-        }
-        let make = |label| DatasetSample {
-            session_group_hash: sid,
-            label,
-            len: win_len as u8,
-            events: *seq_buf,
-            summary: *sum_buf,
-        };
+        if win_len < self.opts.min_events || sum_buf.iter().any(|v| !v.is_finite()) { return; }
+        let make = |label| DatasetSample { session_group_hash: sid, label, len: win_len as u8, events: *seq_buf, summary: *sum_buf };
         if let Some(cls) = attack_class {
-            if self.opts.out_attacks.is_some()
-                && self.opts.max_windows.is_none_or(|cap| self.attacks.len() < cap)
-            {
+            if self.opts.out_attacks.is_some() && self.opts.max_windows.is_none_or(|cap| self.attacks.len() < cap) {
                 self.attacks.push(make(cls));
             }
-        } else if clean_benign
-            && self.opts.out_benign.is_some()
-            && self.opts.max_windows.is_none_or(|cap| self.benign.len() < cap)
-        {
+        } else if clean_benign && self.opts.out_benign.is_some() && self.opts.max_windows.is_none_or(|cap| self.benign.len() < cap) {
             self.benign.push(make(SentinelClass::Benign));
+            if is_hard_benign { self.stats.hard_benign_windows += 1; }
         }
     }
 }
@@ -178,13 +171,14 @@ pub fn extract_behavior_kv(
         if src == "-" {
             let stdin = io::stdin();
             stream_kv_reader(stdin.lock(), &mut sessions, &mut lru, &mut touch, &mut acc)?;
-        } else if src.ends_with(".gz") {
-            let file = File::open(src)?;
-            let dec = MultiGzDecoder::new(BufReader::new(file));
-            stream_kv_reader(BufReader::new(dec), &mut sessions, &mut lru, &mut touch, &mut acc)?;
         } else {
-            let file = File::open(src)?;
-            stream_kv_reader(BufReader::new(file), &mut sessions, &mut lru, &mut touch, &mut acc)?;
+            let mut reader = BufReader::new(File::open(src)?);
+            if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+                let dec = MultiGzDecoder::new(reader);
+                stream_kv_reader(BufReader::new(dec), &mut sessions, &mut lru, &mut touch, &mut acc)?;
+            } else {
+                stream_kv_reader(reader, &mut sessions, &mut lru, &mut touch, &mut acc)?;
+            }
         }
     }
 

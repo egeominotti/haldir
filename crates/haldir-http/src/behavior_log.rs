@@ -20,7 +20,7 @@ use crate::behavior_writer::{BehaviorLogWriter, open_initial_behavior_writer};
 use crate::state::HttpError;
 
 const POLL_SLICE: Duration = Duration::from_millis(250);
-const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Lightweight zero-PII Action|Reaction event enqueued from the HTTP hot path.
 #[derive(Debug, Clone)]

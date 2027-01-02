@@ -16,6 +16,7 @@ use haldir_sentinel_train::export::{
     write_signed_hmdl,
 };
 use haldir_sentinel_train::kv_extract::{KvExtractOptions, extract_behavior_kv};
+use haldir_sentinel_train::kv_overrides::HardBenignOverrides;
 use haldir_sentinel_train::nn_train::{train_model, validate_train_config};
 use haldir_sentinel_train::quantize::calibrate_and_quantize;
 use haldir_sentinel_train::sim_gen::generate_sim_windows;
@@ -65,7 +66,12 @@ fn run(cli: Cli) -> Result<(), TrainError> {
             out_embeddings,
             min_events,
             max_windows,
+            hard_benign_sids,
+            hard_benign_ips,
+            hard_benign_files,
         } => {
+            let hard_benign =
+                HardBenignOverrides::load(&hard_benign_sids, &hard_benign_ips, &hard_benign_files)?;
             let stats = extract_behavior_kv(
                 &logs,
                 KvExtractOptions {
@@ -74,12 +80,14 @@ fn run(cli: Cli) -> Result<(), TrainError> {
                     out_benign,
                     out_attacks,
                     out_embeddings,
+                    hard_benign,
                 },
             )?;
             println!(
-                "Extracted behavioral KV dataset: sessions={} benign_windows={} attack_windows={} embedding_rows={} (lines={} parse_errors={})",
+                "Extracted behavioral KV dataset: sessions={} benign_windows={} (hard_benign={}) attack_windows={} embedding_rows={} (lines={} parse_errors={})",
                 stats.sessions_seen,
                 stats.benign_windows,
+                stats.hard_benign_windows,
                 stats.attack_windows,
                 stats.embedding_rows,
                 stats.lines_read,

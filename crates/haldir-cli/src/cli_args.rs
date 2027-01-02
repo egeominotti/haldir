@@ -64,6 +64,16 @@ pub enum BansAction {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Export zero-PII `ip=<12-hex>` hashes of operator-unbanned addresses for closed-loop
+    /// hard-negative mining (`haldir-sentinel-train extract-kv --hard-benign-file`).
+    HardBenign {
+        /// Path to haldir.toml (default: `./haldir.toml`, then `/etc/haldir/haldir.toml`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Maximum recent unban records to read from SQLite WAL.
+        #[arg(long, default_value_t = 5000)]
+        limit: usize,
+    },
 }
 
 /// Canary management subcommands.

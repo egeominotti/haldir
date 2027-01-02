@@ -305,4 +305,11 @@ sys.exit(bad)
 PY
 pass "the proxy configs on the website are the ones in deploy/proxies"
 
+# 10. Fleet behavioral KV pull script CLI validation.
+bash scripts/pull-behavior-kv.sh --help >/dev/null || fail "pull-behavior-kv.sh --help failed"
+rc=0
+bash scripts/pull-behavior-kv.sh --bogus-flag >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -eq 2 ]] || fail "pull-behavior-kv.sh --bogus-flag exited ${rc}, expected 2"
+pass "pull-behavior-kv.sh syntax and CLI argument validation"
+
 echo "All scripts/test-ops.sh checks PASSED."

@@ -31,6 +31,7 @@ pub mod ops_cidr;
 pub mod ops_cmd;
 pub mod ops_dispatch;
 mod ops_format;
+pub mod ops_hard_benign;
 mod ops_unban;
 mod peer_asn1;
 pub mod peer_anti_entropy;

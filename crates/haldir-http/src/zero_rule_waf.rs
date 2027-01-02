@@ -41,6 +41,10 @@ fn joined_cookie_pairs(pairs: &[(&str, &str)]) -> Option<String> {
     Some(joined)
 }
 
+/// Request extension marker preventing duplicate `allow` KV emission after `WafMode::Detect`.
+#[derive(Clone, Copy)]
+pub(crate) struct WafBehaviorLogged;
+
 /// What a request has been counted for. `/_haldir/check` inspects it once for each URI that its headers
 /// name: every limit must see the request, whichever header names it, but only once. The other headers
 /// are the same each time, so they are read once as well.
@@ -49,6 +53,11 @@ pub(crate) struct Counted {
     headers: Cell<bool>,
     rate: Cell<bool>,
     login: Cell<Option<LoginPathClass>>,
+    behavior_logged: Cell<bool>,
+}
+
+impl Counted {
+    pub(crate) fn behavior_logged(&self) -> bool { self.behavior_logged.get() }
 }
 
 /// Runs opt-in zero-rule WAF inspection for the `/_haldir/check` forward-auth sidecar using an
@@ -68,6 +77,7 @@ pub(crate) fn maybe_handle_check_waf_pairs(
     count_waf_decision(state, mode);
     let status = match mode { WafMode::Detect => 200, WafMode::Tarpit => tarpit_status.as_u16(), WafMode::Block => 403 };
     crate::behavior_hook::maybe_emit_waf(state, ctx, haldir_core::BehaviorSurface::Check, method, raw_path, query, headers, now_ms, finding.kind, mode, Some(status));
+    counted.behavior_logged.set(true);
     match mode {
         WafMode::Detect => None,
         WafMode::Tarpit => Some(tarpit_response(tarpit_status)),
@@ -77,47 +87,32 @@ pub(crate) fn maybe_handle_check_waf_pairs(
 
 /// Runs opt-in zero-rule WAF inspection for standalone decoy routes.
 pub(crate) fn maybe_handle_standalone_waf(
-    state: &HttpState, ctx: &RequestContext, method: &str, uri: &Uri, headers: &HeaderMap,
-    is_http10: bool,
+    state: &HttpState, ctx: &RequestContext, method: &str, uri: &Uri, headers: &HeaderMap, is_http10: bool,
 ) -> Option<Response> {
-    enforce_surface_waf(state, ctx, method, uri, headers, None, is_http10).map(|(_, resp)| resp)
+    enforce_surface_waf(state, ctx, method, uri, headers, None, is_http10).err().map(|(_, resp)| resp)
 }
 
 /// Inspects an inline reverse-proxy request with the opt-in zero-rule WAF, peeking up to
 /// `waf.inspect_post_body_bytes` of non-binary write bodies while forwarding the complete
 /// body byte-for-byte intact on clean or `detect`/`shadow_mode` requests.
 pub(crate) async fn maybe_inspect_inline_request(
-    state: &HttpState, ctx: &RequestContext, req: Request<Body>,
+    state: &HttpState, ctx: &RequestContext, mut req: Request<Body>,
 ) -> Result<Request<Body>, Response> {
     let (inspect_limit, inspect_multipart, observe_only, skip) = {
         let policy = state.policy();
-        let skip = !policy.waf.enabled
-            || policy.is_allowlisted(ctx.client_ip)
-            || is_path_excluded(req.uri().path(), &policy.waf.exclude_paths);
-        (
-            policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES),
-            policy.waf.inspect_multipart,
-            policy.shadow_mode || policy.waf.mode == WafMode::Detect,
-            skip,
-        )
+        let skip = !policy.waf.enabled || policy.is_allowlisted(ctx.client_ip) || is_path_excluded(req.uri().path(), &policy.waf.exclude_paths);
+        (policy.waf.inspect_post_body_bytes.min(MAX_WAF_INSPECT_POST_BODY_BYTES), policy.waf.inspect_multipart, policy.shadow_mode || policy.waf.mode == WafMode::Detect, skip)
     };
-    if skip {
-        return Ok(req);
-    }
+    if skip { return Ok(req); }
 
     let reads = Reads::of(req.headers(), inspect_multipart);
-    let needs_body_peek = matches!(req.method(), &Method::POST | &Method::PUT | &Method::PATCH)
-        && inspect_limit > 0
-        && reads != Reads::Nothing;
+    let needs_body_peek = matches!(req.method(), &Method::POST | &Method::PUT | &Method::PATCH) && inspect_limit > 0 && reads != Reads::Nothing;
     if !needs_body_peek {
         let is_http10 = req.version() == Version::HTTP_10;
-        if let Some((mode, resp)) = enforce_surface_waf(
-            state, ctx, req.method().as_str(), req.uri(), req.headers(), None, is_http10,
-        ) {
-            count_waf_decision(state, mode);
-            return Err(resp);
+        match enforce_surface_waf(state, ctx, req.method().as_str(), req.uri(), req.headers(), None, is_http10) {
+            Ok(logged) => { if logged { req.extensions_mut().insert(WafBehaviorLogged); } return Ok(req); }
+            Err((mode, resp)) => { count_waf_decision(state, mode); return Err(resp); }
         }
-        return Ok(req);
     }
 
     let slot = match state.inspect_permits.acquire(&state.policy(), ctx.client_ip, &req).await {
@@ -132,11 +127,9 @@ pub(crate) async fn maybe_inspect_inline_request(
     drop(slot);
     let inspected = prefix.get(..prefix.len().min(inspect_limit)).unwrap_or(&prefix);
     let is_http10 = parts.version == Version::HTTP_10;
-    if let Some((mode, resp)) = enforce_surface_waf(
-        state, ctx, parts.method.as_str(), &parts.uri, &parts.headers, Some(inspected), is_http10,
-    ) {
-        count_waf_decision(state, mode);
-        return Err(resp);
+    match enforce_surface_waf(state, ctx, parts.method.as_str(), &parts.uri, &parts.headers, Some(inspected), is_http10) {
+        Ok(logged) => { if logged { parts.extensions.insert(WafBehaviorLogged); } }
+        Err((mode, resp)) => { count_waf_decision(state, mode); return Err(resp); }
     }
 
     prefix.shrink_to_fit();
@@ -145,9 +138,7 @@ pub(crate) async fn maybe_inspect_inline_request(
         Body::from(prefix)
     } else {
         let head = Bytes::from(prefix);
-        Body::from_stream(
-            futures_util::stream::once(async move { Ok::<Bytes, axum::Error>(head) }).chain(stream),
-        )
+        Body::from_stream(futures_util::stream::once(async move { Ok::<Bytes, axum::Error>(head) }).chain(stream))
     };
     Ok(Request::from_parts(parts, body))
 }
@@ -155,21 +146,20 @@ pub(crate) async fn maybe_inspect_inline_request(
 fn enforce_surface_waf(
     state: &HttpState, ctx: &RequestContext, method: &str, uri: &Uri, headers: &HeaderMap,
     body: Option<&[u8]>, is_http10: bool,
-) -> Option<(WafMode, Response)> {
+) -> Result<bool, (WafMode, Response)> {
     let policy = state.policy();
     let raw_path = uri.path();
-    let finding = detect_waf_finding(
-        state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10, &Counted::default(),
-    )?;
+    let Some(finding) = detect_waf_finding(state, &policy, ctx, method, raw_path, uri.query(), headers, body, is_http10, &Counted::default()) else {
+        return Ok(false);
+    };
     let mode = apply_waf_finding(state, &policy, ctx, raw_path, finding);
     let status = match mode { WafMode::Detect | WafMode::Tarpit => 200, WafMode::Block => 403 };
     crate::behavior_hook::maybe_emit_waf(state, ctx, haldir_core::BehaviorSurface::Inline, method, raw_path, uri.query(), headers, now_unix_ms(), finding.kind, mode, Some(status));
-    let resp = match mode {
-        WafMode::Detect => return None,
-        WafMode::Tarpit => serve_waf_tarpit(state, ctx, method, raw_path, headers),
-        WafMode::Block => drop_close_response(),
-    };
-    Some((mode, resp))
+    match mode {
+        WafMode::Detect => Ok(true),
+        WafMode::Tarpit => Err((mode, serve_waf_tarpit(state, ctx, method, raw_path, headers))),
+        WafMode::Block => Err((mode, drop_close_response())),
+    }
 }
 
 /// Reads up to `limit` bytes to inspect. A body that takes longer than `timeout` is refused, or, when

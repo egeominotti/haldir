@@ -12,6 +12,7 @@ pub mod error;
 pub mod export;
 pub mod kv_extract;
 mod kv_export;
+pub mod kv_overrides;
 pub mod nn_bwd;
 mod nn_bwd_layers;
 pub mod nn_fwd;

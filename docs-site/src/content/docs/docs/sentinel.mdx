@@ -218,14 +218,24 @@ behavior_kv_allow_sample_bps = 10000                # 10000 = 100% (SIGHUP hot-r
 
 Then convert rotated `.kv.gz` files directly into closed-loop `.hds` Sentinel training sets and/or Action|Reaction + normalized 32+16 behavioral embedding JSONL datasets:
 
-```bash title="Closed-loop KV extraction (.hds + Action|Reaction embeddings)"
+```bash title="Closed-loop KV extraction (.hds + Action|Reaction embeddings + operator hard-negatives)"
+# Export zero-PII operator unban hashes on each node (no raw IPs leave the server)
+haldir bans hard-benign --config /etc/haldir/haldir.toml > /tmp/hard_benign.txt
+
 haldir-sentinel-train extract-kv \
   --log /var/lib/haldir/behavior.kv.gz.1 \
   --log /var/lib/haldir/behavior.kv.gz \
+  --hard-benign-file /tmp/hard_benign.txt \
   --out-benign /tmp/benign.hds \
   --out-attacks /tmp/attacks.hds \
   --out-embeddings /tmp/action_reaction_embeddings.jsonl.gz \
   --min-events 6
+
+# Or pull & balance an entire fleet in one command (writes per-node .hds, embeddings, and REPORT.md)
+./scripts/pull-behavior-kv.sh \
+  --node store1\|root@10.0.0.1\|50000 \
+  --node api1\|root@10.0.0.2\|50000 \
+  --out-dir /tmp/haldir-fleet-dataset
 ```
 
 <details>

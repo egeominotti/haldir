@@ -194,7 +194,7 @@ impl BehaviorLogWriter {
 }
 
 fn compress_gzip_member(raw: &[u8]) -> io::Result<Vec<u8>> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), Compression::fast());
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 4 + 64), Compression::default());
     enc.write_all(raw)?;
     enc.finish()
 }

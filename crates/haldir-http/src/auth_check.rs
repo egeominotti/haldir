@@ -216,8 +216,10 @@ fn evaluate_check(
         crate::sentinel_hook::maybe_emit_check(&snap, state.sentinel.as_ref(), &ctx, check_method, raw_path, query, headers, now_ms, allowlisted);
     }
     let attach_bait = policy.http.inject_web_canaries && !allowlisted;
-    let rx = if attach_bait { BehaviorReaction::AllowBait } else { BehaviorReaction::Allow };
-    crate::behavior_hook::maybe_emit(state, &ctx, BehaviorSurface::Check, check_method, raw_path, query, headers, now_ms, SinkSubmissionKind::None, rx, "clean", attach_bait, None, Some(200));
+    if !counted.behavior_logged() {
+        let rx = if attach_bait { BehaviorReaction::AllowBait } else { BehaviorReaction::Allow };
+        crate::behavior_hook::maybe_emit(state, &ctx, BehaviorSurface::Check, check_method, raw_path, query, headers, now_ms, SinkSubmissionKind::None, rx, "clean", attach_bait, None, Some(200));
+    }
     count_decision(state, "allow");
     Ok(allow_response_with_bait(&state.node_secret, &snap, canonical.as_ref(), now_ms, attach_bait))
 }

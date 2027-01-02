@@ -151,6 +151,7 @@ fn extract_kv_builds_clean_benign_and_retroactively_labeled_attack_hds_and_ar_em
             out_benign: Some(benign_hds.clone()),
             out_attacks: Some(attacks_hds.clone()),
             out_embeddings: Some(emb_gz.clone()),
+            ..KvExtractOptions::default()
         },
     )
     .expect("extract kv");
@@ -256,4 +257,166 @@ fn extract_kv_cli_binary_runs_end_to_end_on_gz_input() {
     assert_eq!(read_hds(&out_benign).expect("read hds").len(), 1);
     let text = std::fs::read_to_string(&out_emb).expect("read emb");
     assert_eq!(text.lines().count(), 6);
+}
+
+#[test]
+fn extract_kv_hard_benign_overrides_promote_unbanned_sessions_to_benign_hds() {
+    let dir = TempDir::new().expect("tempdir");
+    let kv_path = dir.path().join("fp_case.kv");
+    let hb_file = dir.path().join("hard_benign.txt");
+    let out_benign = dir.path().join("benign.hds");
+    let out_attacks = dir.path().join("attacks.hds");
+    let out_emb = dir.path().join("emb.jsonl");
+
+    let mut file = File::create(&kv_path).expect("create kv");
+    // Session A (overridden by sid): triggered a false-positive tarpit.
+    // Session B (overridden by ip_h): triggered a false-positive waf_detect.
+    for (sid, ip_h, rx, why) in [
+        (0xaaaa_1111u64, 0x0011_2233_4455u64, BehaviorReaction::Tarpit, "waf:script_probe_flood"),
+        (0xbbbb_2222u64, 0x0066_7788_99aau64, BehaviorReaction::WafDetect, "waf:adaptive_rate_limit"),
+    ] {
+        for i in 0..6u64 {
+            let (fv, ph, uh, fl) = feat("GET", &format!("/dashboard/api/{i}"), "Mozilla/5.0");
+            let turn_rx = if i == 5 { rx } else { BehaviorReaction::Allow };
+            let turn_why = if i == 5 { why } else { "clean" };
+            let rec = BehaviorKvRecord {
+                ts_ms: 80_000 + i * 200,
+                sid,
+                ip_h,
+                seq: (i + 1) as u32,
+                dt_ms: if i == 0 { 0 } else { 200 },
+                prev_rx: if i == 0 { None } else { Some(BehaviorReaction::Allow) },
+                surface: BehaviorSurface::Check,
+                method: "GET".to_owned(),
+                path_hash: ph,
+                ua_hash: uh,
+                static_features: fv,
+                flags: fl,
+                ja4: None,
+                submission: SinkSubmissionKind::None,
+                reaction: turn_rx,
+                reason: turn_why.to_owned(),
+                bait_injected: false,
+                sink_stage: None,
+                status_code: Some(200),
+                shadow_mode: false,
+                sentinel_conf_q16: None,
+                sentinel_anom_q16: None,
+            };
+            writeln!(file, "{}", encode_behavior_kv_line(&rec)).expect("write");
+        }
+    }
+    drop(file);
+    std::fs::write(
+        &hb_file,
+        "# operator unbans (zero-PII)\nsid=00000000aaaa1111\nip=0066778899aa\n",
+    )
+    .expect("write hb");
+
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel-train");
+    let output = std::process::Command::new(bin)
+        .args([
+            "extract-kv",
+            "--log",
+            kv_path.to_str().expect("utf8"),
+            "--hard-benign-file",
+            hb_file.to_str().expect("utf8"),
+            "--out-benign",
+            out_benign.to_str().expect("utf8"),
+            "--out-attacks",
+            out_attacks.to_str().expect("utf8"),
+            "--out-embeddings",
+            out_emb.to_str().expect("utf8"),
+            "--min-events",
+            "6",
+        ])
+        .output()
+        .expect("run extract-kv");
+    assert!(
+        output.status.success(),
+        "cli failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read_hds(&out_benign).expect("benign").len(), 2);
+    assert_eq!(read_hds(&out_attacks).expect("attacks").len(), 0);
+    let rows: Vec<Value> = std::fs::read_to_string(&out_emb)
+        .expect("emb")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(rows.len(), 12);
+    assert!(rows.iter().all(|r| r["session_label"] == "hard_benign"));
+}
+
+#[test]
+fn pull_behavior_kv_script_runs_end_to_end_with_local_nodes_and_hard_benign() {
+    let dir = TempDir::new().expect("tempdir");
+    let node_dir = dir.path().join("node_a");
+    let out_dir = dir.path().join("fleet_out");
+    std::fs::create_dir_all(&node_dir).expect("mkdir");
+
+    // Write rotated .kv.gz.1 (turns 0..3) and active .kv.gz (turns 3..6) to verify oldest-first ordering.
+    for (fname, range) in [("behavior.kv.gz.1", 0..3u64), ("behavior.kv.gz", 3..6u64)] {
+        let mut enc = GzEncoder::new(File::create(node_dir.join(fname)).expect("gz"), Compression::default());
+        for i in range {
+            let (fv, ph, uh, fl) = feat("GET", &format!("/item/{i}"), "Mozilla/5.0");
+            let rx = if i == 5 { BehaviorReaction::Tarpit } else { BehaviorReaction::Allow };
+            let why = if i == 5 { "waf:script_probe_flood" } else { "clean" };
+            let rec = BehaviorKvRecord {
+                ts_ms: 90_000 + i * 300,
+                sid: 0xcccc_3333,
+                ip_h: 0x00aa_bbcc_ddee,
+                seq: (i + 1) as u32,
+                dt_ms: if i == 0 { 0 } else { 300 },
+                prev_rx: if i == 0 { None } else { Some(BehaviorReaction::Allow) },
+                surface: BehaviorSurface::Check,
+                method: "GET".to_owned(),
+                path_hash: ph,
+                ua_hash: uh,
+                static_features: fv,
+                flags: fl,
+                ja4: None,
+                submission: SinkSubmissionKind::None,
+                reaction: rx,
+                reason: why.to_owned(),
+                bait_injected: false,
+                sink_stage: None,
+                status_code: Some(200),
+                shadow_mode: false,
+                sentinel_conf_q16: None,
+                sentinel_anom_q16: None,
+            };
+            writeln!(enc, "{}", encode_behavior_kv_line(&rec)).expect("write");
+        }
+        enc.finish().expect("finish");
+    }
+    std::fs::write(node_dir.join("hard_benign.txt"), "ip=00aabbccddee\n").expect("hb");
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pull-behavior-kv.sh");
+    let bin = env!("CARGO_BIN_EXE_haldir-sentinel-train");
+    let output = std::process::Command::new("bash")
+        .arg(&script)
+        .args([
+            "--local-node",
+            &format!("shop1|{}|100", node_dir.display()),
+            "--out-dir",
+            out_dir.to_str().expect("utf8"),
+            "--trainer",
+            bin,
+            "--min-events",
+            "6",
+        ])
+        .output()
+        .expect("run pull-behavior-kv.sh");
+    assert!(
+        output.status.success(),
+        "script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = std::fs::read_to_string(out_dir.join("REPORT.md")).expect("report");
+    assert!(report.contains("shop1") && report.contains("hard_benign=1"), "report={report}");
+    assert_eq!(read_hds(&out_dir.join("datasets/shop1/benign.hds")).expect("b").len(), 1);
+    assert_eq!(read_hds(&out_dir.join("datasets/shop1/attacks.hds")).expect("a").len(), 0);
 }

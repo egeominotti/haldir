@@ -225,9 +225,14 @@ async fn forward_upstream(
     let reader = Reader::of(state, ctx, &parts.uri, &parts.headers);
     let wants_page = crate::page_bait::may_want_page(&parts.method, &parts.headers);
     let sentinel_frame = crate::sentinel_hook::build_inline_frame(state, ctx, &parts.method, &parts.uri, &parts.headers);
-    let behavior_event = crate::behavior_hook::build_inline_allow_event(
-        state, ctx, &parts.method, &parts.uri, &parts.headers, inject_any_canaries && !allowlisted,
-    );
+    let behavior_event = parts
+        .extensions
+        .get::<crate::zero_rule_waf::WafBehaviorLogged>()
+        .is_none()
+        .then(|| crate::behavior_hook::build_inline_allow_event(
+            state, ctx, &parts.method, &parts.uri, &parts.headers, inject_any_canaries && !allowlisted,
+        ))
+        .flatten();
     prepare_upstream_headers(
         &mut parts.headers,
         &parts.method,

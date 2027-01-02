@@ -10,7 +10,7 @@ echo "==> [1/9] Agent invariants"
 
 echo "==> [2/9] Shell syntax check"
 sh -n scripts/install.sh
-bash -n scripts/check-agent-invariants.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
+bash -n scripts/check-agent-invariants.sh scripts/pull-behavior-kv.sh scripts/test-install.sh scripts/test-ops.sh scripts/verify-all.sh scripts/verify-tla.sh
 echo "PASS: sh -n scripts/install.sh && bash -n bash scripts"
 
 echo "==> [3/9] Installer Zero-Mock loopback tests and ops tooling tests"
