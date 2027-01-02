@@ -9,6 +9,7 @@ mod behavior;
 mod config;
 mod dlp;
 mod inspect;
+mod sink_parse;
 mod tarpit;
 mod types;
 mod waf_eval;

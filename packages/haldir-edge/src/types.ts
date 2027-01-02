@@ -58,6 +58,11 @@ export interface EdgeDlpFinding {
   block: boolean;
 }
 
+export interface EdgeInspectAndRenderResult {
+  decision: EdgeInspectResult;
+  response: Response | null;
+}
+
 export interface BanStore {
   check(ip: string, nowMs: number): Promise<BanVerdict | null> | BanVerdict | null;
   put(ip: string, verdict: BanVerdict, ttlSecs: number, nowMs: number): Promise<void> | void;
@@ -71,7 +76,11 @@ export type WasmInitSource = BufferSource | WebAssembly.Module | Response | URL 
 
 export interface HaldirEdgeOptions {
   config: HaldirEdgeConfig;
-  /** Explicit trusted header carrying the real client IP (e.g. "cf-connecting-ip"). Never reads X-Forwarded-For unless explicitly set. */
+  /**
+   * Explicit single-hop trusted header carrying the real client IP (e.g. "cf-connecting-ip", "x-real-ip").
+   * Rejects spoofable multi-hop headers ("x-forwarded-for", "forwarded") fail-closed — use `getClientIp`
+   * when parsing from the trusted right edge of a proxy chain.
+   */
   clientIpHeader?: string;
   /** Custom client IP extractor when running behind custom proxies or sockets. */
   getClientIp?: (request: Request) => string | undefined;
@@ -95,5 +104,11 @@ export interface HaldirEdgeInstance {
     fallbackClientIp?: string,
   ): Promise<Response>;
   inspectRaw(request: Request, fallbackClientIp?: string, ctx?: EdgeExecutionContext): Promise<EdgeInspectResult>;
+  inspectAndRender(
+    request: Request,
+    fallbackClientIp?: string,
+    ctx?: EdgeExecutionContext,
+  ): Promise<EdgeInspectAndRenderResult>;
+  reportError(error: unknown): void;
   free(): void;
 }

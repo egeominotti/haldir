@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use haldir_core::{
     CanaryKind, CanonicalError, DEFAULT_HTTP_SEMANTIC_SCOPE, ReaderKeys, Story, WafMode,
@@ -18,10 +18,14 @@ pub(crate) fn evaluate_edge_request(
     req: &EdgeRequest,
     now_ms: u64,
 ) -> EdgeInspectOutput {
-    let Ok(parsed_ip) = req.client_ip.trim().parse::<IpAddr>() else {
-        return EdgeInspectOutput::fail_open("invalid_ip_fail_open");
+    let client_ip = match req.client_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.parse::<IpAddr>() {
+            Ok(parsed) => Some(canonical_ip(parsed)),
+            Err(_) => return EdgeInspectOutput::fail_open("invalid_ip_fail_open"),
+        },
     };
-    let client_ip = canonical_ip(parsed_ip);
+    let decoy_ip = client_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let (raw_path, query) = split_uri(&req.uri);
     let (canonical, path_invalid) = match normalize_path_cow(raw_path) {
         Ok(c) => (c, false),
@@ -39,11 +43,13 @@ pub(crate) fn evaluate_edge_request(
         Err(_) => (Cow::Borrowed("/"), true),
     };
 
-    if engine.cfg.is_allowlisted(client_ip) {
+    if client_ip.is_some_and(|ip| engine.cfg.is_allowlisted(ip)) {
         return EdgeInspectOutput::fail_open("allowlisted");
     }
 
-    if let Some(banned) = req.already_banned.as_deref() {
+    if client_ip.is_some()
+        && let Some(banned) = req.already_banned.as_deref()
+    {
         if banned.eq_ignore_ascii_case("drop") {
             return EdgeInspectOutput {
                 decision: EdgeDecision::Block,
@@ -93,7 +99,7 @@ pub(crate) fn evaluate_edge_request(
             &engine.company,
             &engine.canary_engine,
             &engine.cfg.raw.allowed_origin,
-            client_ip,
+            decoy_ip,
             now_ms,
             target,
         );
@@ -111,7 +117,7 @@ pub(crate) fn evaluate_edge_request(
     if engine.cfg.raw.exploit_traps
         && let Some((kind, _)) = detect_exploit_with_source_iter(&req.uri, hdr_pairs.iter().copied())
     {
-        let keys = ReaderKeys::of(&engine.canary_engine, &engine.cfg.node_secret, client_ip);
+        let keys = ReaderKeys::of(&engine.canary_engine, &engine.cfg.node_secret, decoy_ip);
         let story = Story {
             company: &engine.company,
             keys: &keys,
@@ -191,7 +197,7 @@ pub(crate) fn evaluate_edge_request(
 
 fn contain_or_shadow(
     engine: &EdgeEngine,
-    client_ip: IpAddr,
+    client_ip: Option<IpAddr>,
     reason: String,
     body: Option<String>,
     headers: Vec<(String, String)>,
@@ -208,8 +214,8 @@ fn contain_or_shadow(
         headers,
         body,
         reason,
-        ban_action: Some(EdgeBanAction {
-            target: client_ip.to_string(),
+        ban_action: client_ip.map(|ip| EdgeBanAction {
+            target: ip.to_string(),
             verdict,
             ttl_secs: engine.cfg.raw.ban_ttl_secs,
         }),

@@ -18,7 +18,7 @@ pub(crate) fn maybe_encode_behavior_kv(
     if !engine.cfg.raw.behavior_kv_enabled {
         return None;
     }
-    let parsed_ip = req.client_ip.trim().parse::<IpAddr>().ok()?;
+    let parsed_ip = req.client_ip.as_deref()?.trim().parse::<IpAddr>().ok()?;
     let actor_ip_16 = match canonical_ip(parsed_ip) {
         IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
         IpAddr::V6(v6) => v6.octets(),

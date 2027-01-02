@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EdgeRequest {
-    pub client_ip: String,
+    #[serde(default)]
+    pub client_ip: Option<String>,
     pub method: String,
     pub uri: String,
     #[serde(default)]

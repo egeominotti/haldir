@@ -65,7 +65,7 @@ impl Default for EdgeConfig {
             waf_mode: WafMode::Tarpit,
             waf_rate_limit_rpm: 0,
             waf_script_probe_threshold: 6,
-            waf_login_max_attempts: 25,
+            waf_login_max_attempts: 150,
             waf_exclude_paths: Vec::new(),
             maze_template: MazeTemplate::Enterprise,
             tarpit_sink: TarpitSinkMode::Adaptive,

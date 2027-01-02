@@ -188,6 +188,7 @@ export class EdlSyncBanStore implements BanStore {
       this.applySnapshot(text, resp.headers.get("etag"));
       this.lastSyncMs = Date.now();
     } catch (err) {
+      this.lastSyncMs = Date.now();
       this.opts.onError?.(err);
     } finally {
       clearTimeout(timer);
@@ -216,13 +217,20 @@ export class EdlSyncBanStore implements BanStore {
     this.exactIps = exact;
     this.v4Cidrs = v4;
     this.v6Cidrs = v6;
-    if (etag) this.etag = etag;
+    this.etag = etag;
   }
 
   private matchesCidr(ip: string): boolean {
     const v4Num = parseIpv4(ip);
     if (v4Num !== null) {
-      return this.v4Cidrs.some((c) => ((v4Num & c.mask) >>> 0) === c.network);
+      if (this.v4Cidrs.some((c) => ((v4Num & c.mask) >>> 0) === c.network)) {
+        return true;
+      }
+      if (this.v6Cidrs.length > 0) {
+        const mappedV6 = (0xffffn << 32n) | BigInt(v4Num);
+        return this.v6Cidrs.some((c) => (mappedV6 & c.mask) === c.network);
+      }
+      return false;
     }
     const v6Num = parseIpv6(ip);
     if (v6Num !== null) {
@@ -233,12 +241,70 @@ export class EdlSyncBanStore implements BanStore {
 }
 
 export function canonicalizeIp(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed.startsWith("::ffff:")) {
-    const rest = trimmed.slice(7);
-    if (parseIpv4(rest) !== null) return rest;
+  const stripped = stripIpPortAndBrackets(raw.trim()).toLowerCase();
+  const v4 = parseIpv4(stripped);
+  if (v4 !== null) {
+    return formatIpv4(v4);
   }
-  return trimmed;
+  const v6 = parseIpv6(stripped);
+  if (v6 !== null) {
+    if ((v6 >> 32n) === 0xffffn) {
+      return formatIpv4(Number(v6 & 0xffffffffn));
+    }
+    return formatIpv6(v6);
+  }
+  return stripped;
+}
+
+export function stripIpPortAndBrackets(raw: string): string {
+  if (raw.startsWith("[")) {
+    const end = raw.indexOf("]");
+    if (end > 1) return raw.slice(1, end);
+  }
+  const firstColon = raw.indexOf(":");
+  const lastColon = raw.lastIndexOf(":");
+  if (firstColon > 0 && firstColon === lastColon) {
+    const host = raw.slice(0, firstColon);
+    const port = raw.slice(firstColon + 1);
+    if (/^\d{1,5}$/.test(port) && parseIpv4(host) !== null) {
+      return host;
+    }
+  }
+  return raw;
+}
+
+function formatIpv4(ip: number): string {
+  return `${(ip >>> 24) & 255}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`;
+}
+
+function formatIpv6(ip: bigint): string {
+  const groups: number[] = [];
+  for (let shift = 112n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((ip >> shift) & 0xffffn));
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen < 2) {
+    return groups.map((g) => g.toString(16)).join(":");
+  }
+  const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${left}::${right}`;
 }
 
 function parseIpv4(ip: string): number | null {
@@ -266,7 +332,17 @@ function parseCidrV4(cidr: string): CidrV4 | null {
 
 function parseIpv6(ip: string): bigint | null {
   if (!ip.includes(":")) return null;
-  const sides = ip.split("::");
+  let normalized = ip;
+  const lastColon = ip.lastIndexOf(":");
+  const tail = ip.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const embeddedV4 = parseIpv4(tail);
+    if (embeddedV4 === null) return null;
+    const hi = ((embeddedV4 >>> 16) & 0xffff).toString(16);
+    const lo = (embeddedV4 & 0xffff).toString(16);
+    normalized = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const sides = normalized.split("::");
   if (sides.length > 2) return null;
   const left = sides[0] ? sides[0].split(":") : [];
   const right = sides[1] ? sides[1].split(":") : [];

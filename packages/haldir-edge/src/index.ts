@@ -1,10 +1,11 @@
 import initWasm, { HaldirWasmEngine, initSync } from "../wasm/haldir_wasm.js";
-import { MemoryBanStore, canonicalizeIp } from "./ban-store.js";
+import { MemoryBanStore, canonicalizeIp, stripIpPortAndBrackets } from "./ban-store.js";
 import type {
   BanVerdict,
   EdgeDlpFinding,
   EdgeExecutionContext,
   EdgeHttpResponse,
+  EdgeInspectAndRenderResult,
   EdgeInspectResult,
   HaldirEdgeInstance,
   HaldirEdgeOptions,
@@ -50,6 +51,14 @@ async function ensureWasmInitialized(source?: WasmInitSource): Promise<void> {
  * Creates a Web Standard `@haldir/edge` instance backed by the compiled `haldir-core` WASM engine.
  */
 export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<HaldirEdgeInstance> {
+  if (options.clientIpHeader) {
+    const normalizedHeader = options.clientIpHeader.trim().toLowerCase();
+    if (normalizedHeader === "x-forwarded-for" || normalizedHeader === "forwarded") {
+      throw new Error(
+        `Unsafe clientIpHeader "${options.clientIpHeader}": X-Forwarded-For / Forwarded can be spoofed by clients. Use a single-hop trusted header (e.g. "cf-connecting-ip", "x-real-ip") or a custom getClientIp extractor.`,
+      );
+    }
+  }
   await ensureWasmInitialized(options.wasmModule);
   const engine = new HaldirWasmEngine(JSON.stringify(options.config));
   const banStore = options.banStore ?? new MemoryBanStore(options.config.maxTrackedIps ?? 4_096);
@@ -64,27 +73,26 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
     }
   };
 
-  const resolveIp = (request: Request, fallbackClientIp?: string): string => {
+  const resolveIp = (request: Request, fallbackClientIp?: string): string | null => {
     if (options.getClientIp) {
-      const extracted = options.getClientIp(request);
-      if (extracted && isSafeIpToken(extracted)) return canonicalizeIp(extracted);
+      const extracted = extractSafeIp(options.getClientIp(request));
+      if (extracted) return extracted;
     }
     if (options.clientIpHeader) {
       const raw = request.headers.get(options.clientIpHeader);
       if (raw) {
-        const first = raw.split(",")[0]?.trim();
-        if (first && isSafeIpToken(first)) return canonicalizeIp(first);
+        const extracted = extractSafeIp(raw.split(",")[0]);
+        if (extracted) return extracted;
       }
     }
-    if (fallbackClientIp && isSafeIpToken(fallbackClientIp)) {
-      return canonicalizeIp(fallbackClientIp);
-    }
-    return "0.0.0.0";
+    const fallback = extractSafeIp(fallbackClientIp);
+    if (fallback) return fallback;
+    return null;
   };
 
   const buildRequestJson = async (
     request: Request,
-    clientIp: string,
+    clientIp: string | null,
     alreadyBanned: BanVerdict | null,
   ): Promise<string> => {
     const url = new URL(request.url);
@@ -117,30 +125,79 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
     });
   };
 
+  const evaluateRequest = async (
+    request: Request,
+    fallbackClientIp?: string,
+    ctx?: EdgeExecutionContext,
+  ): Promise<{ decision: EdgeInspectResult; reqJson: string; nowMs: number }> => {
+    const nowMs = Date.now();
+    const clientIp = resolveIp(request, fallbackClientIp);
+    let banned: BanVerdict | null = null;
+    if (clientIp !== null) {
+      try {
+        banned = await banStore.check(clientIp, nowMs);
+      } catch (err) {
+        options.onError?.(err);
+      }
+    }
+    const reqJson = await buildRequestJson(request, clientIp, banned);
+    const rawOut = engine.inspectRequest(reqJson, nowMs);
+    const decision = JSON.parse(rawOut) as EdgeInspectResult;
+    if (decision.banAction && clientIp !== null) {
+      const { target, verdict, ttlSecs } = decision.banAction;
+      schedule(ctx, Promise.resolve().then(() => banStore.put(target, verdict, ttlSecs, nowMs)));
+    }
+    if (decision.behaviorKvLine && options.onBehaviorKv) {
+      schedule(ctx, options.onBehaviorKv(decision.behaviorKvLine));
+    }
+    return { decision, reqJson, nowMs };
+  };
+
   const inspectRaw = async (
     request: Request,
     fallbackClientIp?: string,
     ctx?: EdgeExecutionContext,
   ): Promise<EdgeInspectResult> => {
-    const nowMs = Date.now();
-    const clientIp = resolveIp(request, fallbackClientIp);
-    let banned: BanVerdict | null = null;
-    try {
-      banned = await banStore.check(clientIp, nowMs);
-    } catch (err) {
-      options.onError?.(err);
+    const { decision } = await evaluateRequest(request, fallbackClientIp, ctx);
+    return decision;
+  };
+
+  const inspectAndRender = async (
+    request: Request,
+    fallbackClientIp?: string,
+    ctx?: EdgeExecutionContext,
+  ): Promise<EdgeInspectAndRenderResult> => {
+    const { decision, reqJson, nowMs } = await evaluateRequest(request, fallbackClientIp, ctx);
+    if (decision.decision === "bad_request" || decision.decision === "block") {
+      return {
+        decision,
+        response: new Response(decision.body ?? "", {
+          status: decision.status,
+          headers: decision.headers,
+        }),
+      };
     }
-    const reqJson = await buildRequestJson(request, clientIp, banned);
-    const rawOut = engine.inspectRequest(reqJson, nowMs);
-    const parsed = JSON.parse(rawOut) as EdgeInspectResult;
-    if (parsed.banAction) {
-      const { target, verdict, ttlSecs } = parsed.banAction;
-      schedule(ctx, Promise.resolve().then(() => banStore.put(target, verdict, ttlSecs, nowMs)));
+    if (decision.decision === "tarpit") {
+      if (decision.body !== null) {
+        return {
+          decision,
+          response: new Response(decision.body, {
+            status: decision.status,
+            headers: decision.headers,
+          }),
+        };
+      }
+      const tarpitRaw = engine.renderTarpit(reqJson, nowMs);
+      const tarpit = JSON.parse(tarpitRaw) as EdgeHttpResponse;
+      return {
+        decision,
+        response: new Response(tarpit.body, {
+          status: tarpit.status,
+          headers: tarpit.headers,
+        }),
+      };
     }
-    if (parsed.behaviorKvLine && options.onBehaviorKv) {
-      schedule(ctx, options.onBehaviorKv(parsed.behaviorKvLine));
-    }
-    return parsed;
+    return { decision, response: null };
   };
 
   const handle = async (
@@ -149,64 +206,30 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
     ctx?: EdgeExecutionContext,
     fallbackClientIp?: string,
   ): Promise<Response> => {
-    const nowMs = Date.now();
-    const clientIp = resolveIp(request, fallbackClientIp);
-    let banned: BanVerdict | null = null;
-    try {
-      banned = await banStore.check(clientIp, nowMs);
-    } catch (err) {
-      options.onError?.(err);
-    }
-    const reqJson = await buildRequestJson(request, clientIp, banned);
-    const rawOut = engine.inspectRequest(reqJson, nowMs);
-    const decision = JSON.parse(rawOut) as EdgeInspectResult;
-
-    if (decision.banAction) {
-      const { target, verdict, ttlSecs } = decision.banAction;
-      schedule(ctx, Promise.resolve().then(() => banStore.put(target, verdict, ttlSecs, nowMs)));
-    }
-    if (decision.behaviorKvLine && options.onBehaviorKv) {
-      schedule(ctx, options.onBehaviorKv(decision.behaviorKvLine));
-    }
-
-    if (decision.decision === "bad_request" || decision.decision === "block") {
-      return new Response(decision.body ?? "", {
-        status: decision.status,
-        headers: decision.headers,
-      });
-    }
-
-    if (decision.decision === "tarpit") {
-      if (decision.body !== null) {
-        return new Response(decision.body, {
-          status: decision.status,
-          headers: decision.headers,
-        });
-      }
-      const tarpitRaw = engine.renderTarpit(reqJson, nowMs);
-      const tarpit = JSON.parse(tarpitRaw) as EdgeHttpResponse;
-      return new Response(tarpit.body, {
-        status: tarpit.status,
-        headers: tarpit.headers,
-      });
-    }
+    const { decision, response } = await inspectAndRender(request, fallbackClientIp, ctx);
+    if (response) return response;
 
     const upstreamResp = await upstream(request);
     const contentType = upstreamResp.headers.get("content-type") ?? "";
     if (dlpEnabled && upstreamResp.body && !isLikelyBinaryContentType(contentType)) {
-      const prefixBytes = await readBoundedBytes(upstreamResp.clone(), dlpMaxScanBytes);
-      const dlpRaw = engine.scanResponseDlp(contentType, prefixBytes);
-      if (dlpRaw) {
-        const finding = JSON.parse(dlpRaw) as EdgeDlpFinding;
-        if (options.onDlpFinding) {
-          schedule(ctx, options.onDlpFinding(finding, request));
+      try {
+        const prefixBytes = await readBoundedBytes(upstreamResp.clone(), dlpMaxScanBytes);
+        const dlpRaw = engine.scanResponseDlp(contentType, prefixBytes);
+        if (dlpRaw) {
+          const finding = JSON.parse(dlpRaw) as EdgeDlpFinding;
+          if (options.onDlpFinding) {
+            schedule(ctx, options.onDlpFinding(finding, request));
+          }
+          if (finding.block) {
+            await upstreamResp.body.cancel().catch(() => {});
+            return new Response(null, {
+              status: 502,
+              headers: { "cache-control": "no-store" },
+            });
+          }
         }
-        if (finding.block) {
-          return new Response(null, {
-            status: 502,
-            headers: { "cache-control": "no-store" },
-          });
-        }
+      } catch (err) {
+        options.onError?.(err);
       }
     }
 
@@ -231,8 +254,19 @@ export async function createHaldirEdge(options: HaldirEdgeOptions): Promise<Hald
   return {
     handle,
     inspectRaw,
+    inspectAndRender,
+    reportError: (error: unknown) => {
+      options.onError?.(error);
+    },
     free: () => engine.free(),
   };
+}
+
+function extractSafeIp(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const stripped = stripIpPortAndBrackets(raw.trim());
+  if (!isSafeIpToken(stripped)) return null;
+  return canonicalizeIp(stripped);
 }
 
 function isSafeIpToken(raw: string): boolean {
@@ -240,8 +274,10 @@ function isSafeIpToken(raw: string): boolean {
 }
 
 function isLikelyBinaryContentType(contentType: string): boolean {
-  const ct = contentType.toLowerCase();
+  const ct = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (ct === "image/svg+xml") return false;
   return (
+    ct === "text/event-stream" ||
     ct.startsWith("image/") ||
     ct.startsWith("video/") ||
     ct.startsWith("audio/") ||
@@ -249,7 +285,10 @@ function isLikelyBinaryContentType(contentType: string): boolean {
     ct.startsWith("application/octet-stream") ||
     ct.startsWith("application/wasm") ||
     ct.startsWith("application/pdf") ||
-    ct.startsWith("application/zip")
+    ct.startsWith("application/zip") ||
+    ct.startsWith("application/gzip") ||
+    ct.startsWith("application/x-gzip") ||
+    ct.startsWith("application/zstd")
   );
 }
 
@@ -268,7 +307,11 @@ async function readBoundedBytes(msg: { body: ReadableStream<Uint8Array> | null }
       if (total >= maxBytes) break;
     }
   } finally {
-    await reader.cancel().catch(() => {});
+    // Do NOT await reader.cancel() on a tee()'d clone branch: per WHATWG Streams,
+    // cancel() on one tee branch waits for the other branch to also cancel, which would
+    // deadlock on responses > maxBytes. Fire-and-forget synchronously sets canceled2=true
+    // so tee stops buffering branch2 immediately and cancels the source once branch1 cancels.
+    void reader.cancel().catch(() => {});
   }
   const out = new Uint8Array(total);
   let offset = 0;

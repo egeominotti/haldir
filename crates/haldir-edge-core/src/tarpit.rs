@@ -1,12 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use haldir_core::{
-    CognitiveTarpit, ReaderKeys, SinkSubmission, Story, canonical_ip, derive_sink_actor_id,
+    CognitiveTarpit, ReaderKeys, SinkWords, Story, canonical_ip, derive_sink_actor_id,
     detect_exploit_with_source_iter, evaluate_tarpit_sink, normalize_path, normalize_path_cow,
     render_exploit_decoy,
 };
 
 use crate::EdgeEngine;
+use crate::sink_parse::ParsedSinkSubmission;
 use crate::types::{EdgeHttpResponse, EdgeRequest, split_uri};
 use crate::wp_decoy::{render_wp_decoy_reply, wp_users_target};
 
@@ -17,8 +18,8 @@ pub(crate) fn render_tarpit_response(
 ) -> EdgeHttpResponse {
     let client_ip = req
         .client_ip
-        .trim()
-        .parse::<IpAddr>()
+        .as_deref()
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .map(canonical_ip)
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let (raw_path, query) = split_uri(&req.uri);
@@ -87,7 +88,14 @@ pub(crate) fn render_tarpit_response(
         };
     };
 
-    let sub = parse_sink_submission(query);
+    let words = SinkWords::of(&engine.cfg.node_secret);
+    let parsed_sub = ParsedSinkSubmission::from_request(
+        &words,
+        query,
+        &req.headers,
+        req.body.as_deref().map_or(&[], str::as_bytes),
+    );
+    let sub = parsed_sub.as_submission();
     let actor = derive_sink_actor_id(client_ip, ua, None);
     if let Some(render) = evaluate_tarpit_sink(
         engine.cfg.raw.tarpit_sink,
@@ -130,31 +138,4 @@ pub(crate) fn render_tarpit_response(
         body: resp.body.as_str().to_owned(),
         sink_stage: None,
     }
-}
-
-fn parse_sink_submission(query: Option<&str>) -> SinkSubmission<'_> {
-    let mut sub = SinkSubmission::default();
-    let Some(q) = query else {
-        return sub;
-    };
-    for pair in q.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        if matches!(k, "sessionState" | "token" | "state" | "sync" | "s") {
-            sub.sync_token = Some(v);
-        } else if matches!(k, "answer" | "proof" | "code" | "solution") {
-            sub.proof_code = Some(v);
-        } else if k == "action" {
-            sub.action = Some(v);
-        } else if k == "rot" {
-            sub.rot = v.parse().ok();
-        } else if k == "col" {
-            sub.col = v.parse().ok();
-        }
-        if !k.is_empty() && sub.field_names.len() < 16 {
-            sub.field_names.push(k.to_owned());
-        }
-    }
-    sub
 }
