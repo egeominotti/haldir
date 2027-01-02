@@ -1382,6 +1382,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "haldir-edge-core"
+version = "0.3.29"
+dependencies = [
+ "blake3",
+ "haldir-core",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "haldir-enforce"
 version = "0.3.29"
 dependencies = [
