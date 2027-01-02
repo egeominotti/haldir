@@ -1496,6 +1496,11 @@
   text-decoration: underline;
 }
 
+.hm-card > .hm-card-link {
+  margin-top: auto;
+  align-self: flex-start;
+}
+
 /* 5-Template Maze Previewer */
 .hm-maze-preview {
   display: flex;
